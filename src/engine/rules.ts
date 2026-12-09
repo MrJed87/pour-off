@@ -9,16 +9,16 @@ import type {
   RoundRecord,
 } from './types';
 
-/** 591.0 mL (standard 20 fl oz sports drink bottle) in tenths of a mL */
-export const BOTTLE_CAPACITY_TENTHS = 5910;
-/** 600.0 mL tall straight-sided glass (fits an entire bottle cleanly without overflow) */
-export const GLASS_CAPACITY_TENTHS = 6000;
+/** 600.0 mL bottle in tenths of a mL */
+export const BOTTLE_CAPACITY_TENTHS = 6000;
+/** 300.0 mL tall straight-sided glass (half the bottle, capped with zero overflow) */
+export const GLASS_CAPACITY_TENTHS = 3000;
 /** First to 5 wins takes the match */
 export const WINS_TO_VICTORY = 5;
 /** Within 25.0 mL triggers the dramatic side-by-side glass slide comparison */
 export const CLOSE_CALL_THRESHOLD_TENTHS = 250;
-/** Within 0.2 mL counts as an exact visual tie */
-export const TIE_TOLERANCE_TENTHS = 2;
+/** Ties happen ONLY on an exact 0.1 mL match (e.g. 10.2 vs 10.2) */
+export const TIE_TOLERANCE_TENTHS = 0;
 /** After 2 consecutive 0-0 standoffs, anti-stall requires >= 1.0 mL if you have liquid */
 export const ANTI_STALL_THRESHOLD = 2;
 export const ANTI_STALL_MIN_POUR_TENTHS = 10; // 1.0 mL
@@ -103,6 +103,7 @@ export function getMinPourTenths(state: MatchState, slot: PlayerSlot): number {
 }
 
 export function getMaxPourTenths(state: MatchState, slot: PlayerSlot): number {
+  if (isSuddenDeath(state)) return state.remaining[slot];
   return Math.min(state.remaining[slot], GLASS_CAPACITY_TENTHS);
 }
 

@@ -552,12 +552,22 @@ export function TableCanvas(props: TableCanvasProps) {
       st.tilt += (targetTilt - st.tilt) * Math.min(1, dt * tiltSpeed);
 
       // Step spring-wave surfaces
-      const activeFill = p.activeGlassTenths / GLASS_CAPACITY_TENTHS;
+      const activeGlassCap = p.isSuddenDeath
+        ? Math.max(GLASS_CAPACITY_TENTHS, p.activeGlassTenths)
+        : GLASS_CAPACITY_TENTHS;
+      const activeFill = p.activeGlassTenths / activeGlassCap;
+      const revealCap = p.revealRecord
+        ? Math.max(
+            GLASS_CAPACITY_TENTHS,
+            p.revealRecord.p1Pour,
+            p.revealRecord.p2Pour,
+          )
+        : GLASS_CAPACITY_TENTHS;
       const revLeftFill = p.revealRecord
-        ? p.revealRecord.p1Pour / GLASS_CAPACITY_TENTHS
+        ? p.revealRecord.p1Pour / revealCap
         : activeFill;
       const revRightFill = p.revealRecord
-        ? p.revealRecord.p2Pour / GLASS_CAPACITY_TENTHS
+        ? p.revealRecord.p2Pour / revealCap
         : 0;
 
       leftSurfaceRef.current.step(
@@ -690,7 +700,32 @@ export function TableCanvas(props: TableCanvasProps) {
           );
         }
 
-        // Bottle visual label underneath bottle
+        // Subtle mL graduation ticks along the active glass (100, 200, 300 mL)
+        if (!p.isSuddenDeath) {
+          ctx.save();
+          const tickRight = glassX + glassW / 2 + 4;
+          const innerH = glassGeom.innerBottom - (glassGeom.top + 8);
+          ctx.font = `600 ${Math.round(9 * scale)}px "JetBrains Mono", monospace`;
+          ctx.textAlign = 'left';
+          [
+            [1 / 3, '100'],
+            [2 / 3, '200'],
+            [1, '300'],
+          ].forEach(([frac, label]) => {
+            const ty = glassGeom.innerBottom - (frac as number) * innerH;
+            ctx.strokeStyle = 'rgba(226, 232, 240, 0.28)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(glassX + glassW / 2 - 7, ty);
+            ctx.lineTo(tickRight, ty);
+            ctx.stroke();
+            ctx.fillStyle = 'rgba(148, 163, 184, 0.65)';
+            ctx.fillText(label as string, tickRight + 3, ty + 3);
+          });
+          ctx.restore();
+        }
+
+        // Bottle & glass visual labels + live exact mL readouts
         ctx.save();
         ctx.fillStyle = '#94a3b8';
         ctx.font = `700 ${Math.round(11 * scale)}px "DM Sans", sans-serif`;
@@ -698,9 +733,33 @@ export function TableCanvas(props: TableCanvasProps) {
         ctx.fillText(
           p.activeBottleTenths <= 0 ? 'BOTTLE EMPTY' : 'YOUR BOTTLE',
           bottleRestX,
-          tableY + 20,
+          tableY + 18,
         );
-        ctx.fillText('YOUR GLASS', glassX, tableY + 20);
+        ctx.fillText('YOUR GLASS', glassX, tableY + 18);
+
+        ctx.font = `700 ${Math.round(12 * scale)}px "JetBrains Mono", monospace`;
+        ctx.fillStyle =
+          p.activeBottleTenths <= 0
+            ? '#ff3b5c'
+            : p.activeBottleTenths < 1200
+              ? '#fbbf24'
+              : activeFlavor.foam;
+        ctx.fillText(
+          formatMl(p.activeBottleTenths),
+          bottleRestX,
+          tableY + 34,
+        );
+
+        const glassCapped =
+          !p.isSuddenDeath && p.activeGlassTenths >= GLASS_CAPACITY_TENTHS;
+        ctx.fillStyle = glassCapped ? '#fbbf24' : activeFlavor.foam;
+        ctx.fillText(
+          glassCapped
+            ? `${formatMl(p.activeGlassTenths)} MAX`
+            : formatMl(p.activeGlassTenths),
+          glassX,
+          tableY + 34,
+        );
         ctx.restore();
 
         // Draw opaque tabletop divider on the right

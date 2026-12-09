@@ -192,7 +192,7 @@ export function MatchSummaryModal({
               fontSize="9"
               fontFamily="JetBrains Mono, monospace"
             >
-              591mL
+              600mL
             </text>
             <text
               x={padLeft - 6}

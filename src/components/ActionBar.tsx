@@ -1,5 +1,10 @@
 import { useRef } from 'react';
 import { Droplets, Flame, Lock, ArrowRight } from 'lucide-react';
+import {
+  BOTTLE_CAPACITY_TENTHS,
+  GLASS_CAPACITY_TENTHS,
+  formatMl,
+} from '../engine/rules';
 import { FLAVORS, type FlavorId } from '../engine/types';
 
 interface ActionBarProps {
@@ -8,12 +13,18 @@ interface ActionBarProps {
   isPouring: boolean;
   glassTenths: number;
   bottleTenths: number;
+  isGlassFull: boolean;
   isSuddenDeath: boolean;
   antiStallRequired: boolean;
   canLockIn: boolean;
   revealSettled: boolean;
   waitingNextOnline: boolean;
   matchEnded: boolean;
+  showMeters: boolean;
+  meterBottleLabel: string;
+  meterGlassLabel: string;
+  meterBottleTenths: number;
+  meterGlassTenths: number;
   onPourStart: () => void;
   onPourEnd: () => void;
   onDrip: () => void;
@@ -29,12 +40,18 @@ export function ActionBar({
   isPouring,
   glassTenths,
   bottleTenths,
+  isGlassFull,
   isSuddenDeath,
   antiStallRequired,
   canLockIn,
   revealSettled,
   waitingNextOnline,
   matchEnded,
+  showMeters,
+  meterBottleLabel,
+  meterGlassLabel,
+  meterBottleTenths,
+  meterGlassTenths,
   onPourStart,
   onPourEnd,
   onDrip,
@@ -47,7 +64,7 @@ export function ActionBar({
   const pointerIdRef = useRef<number | null>(null);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
-    if (bottleTenths <= 0) return;
+    if (bottleTenths <= 0 || isGlassFull) return;
     e.preventDefault();
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -70,9 +87,77 @@ export function ActionBar({
     onPourEnd();
   };
 
+  const renderMeters = () => {
+    if (!showMeters) return null;
+    const bottlePct = Math.max(
+      0,
+      Math.min(100, (meterBottleTenths / BOTTLE_CAPACITY_TENTHS) * 100),
+    );
+    const glassCap = isSuddenDeath
+      ? Math.max(GLASS_CAPACITY_TENTHS, meterGlassTenths)
+      : GLASS_CAPACITY_TENTHS;
+    const glassPct = Math.max(
+      0,
+      Math.min(100, (meterGlassTenths / glassCap) * 100),
+    );
+    const glassCapped = !isSuddenDeath && meterGlassTenths >= GLASS_CAPACITY_TENTHS;
+
+    return (
+      <div className="liquid-meters-bar" aria-label="Your bottle and glass liquid levels">
+        <div className="meter-card" data-testid="bottle-meter">
+          <div className="meter-top">
+            <span className="meter-label">{meterBottleLabel}</span>
+            <span
+              className={`meter-value ${meterBottleTenths <= 0 ? 'empty' : meterBottleTenths < 1200 ? 'low' : ''}`}
+            >
+              {formatMl(meterBottleTenths)}{' '}
+              <small>/ 600 mL</small>
+            </span>
+          </div>
+          <div className="meter-track" aria-hidden="true">
+            <div
+              className="meter-fill"
+              style={{
+                width: `${bottlePct}%`,
+                background: flavor.primary,
+                boxShadow: `0 0 10px ${flavor.glow}`,
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="meter-card" data-testid="glass-meter">
+          <div className="meter-top">
+            <span className="meter-label">
+              {meterGlassLabel}
+              {glassCapped && <span className="meter-max-chip">MAX CAP</span>}
+            </span>
+            <span className={`meter-value ${glassCapped ? 'capped' : ''}`}>
+              {formatMl(meterGlassTenths)}{' '}
+              <small>/ {isSuddenDeath ? 'ALL' : '300 mL'}</small>
+            </span>
+          </div>
+          <div className="meter-track" aria-hidden="true">
+            <div
+              className="meter-fill"
+              style={{
+                width: `${glassPct}%`,
+                background: glassCapped ? '#fbbf24' : flavor.primary,
+                boxShadow: glassCapped
+                  ? '0 0 10px rgba(251, 191, 36, 0.55)'
+                  : `0 0 10px ${flavor.glow}`,
+              }}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   if (mode === 'waiting_opponent') {
     return (
       <div className="action-bar">
+        {renderMeters()}
         <div className="action-row single">
           <button type="button" className="lock-btn concede" disabled>
             <span>LOCKED IN · WAITING FOR OPPONENT</span>
@@ -89,6 +174,7 @@ export function ActionBar({
   if (mode === 'revealing') {
     return (
       <div className="action-bar">
+        {renderMeters()}
         <div className="action-row single">
           {matchEnded ? (
             <button
@@ -130,6 +216,7 @@ export function ActionBar({
     const dumpedAll = bottleTenths <= 0;
     return (
       <div className="action-bar">
+        {renderMeters()}
         <div className="action-row single">
           {!dumpedAll ? (
             <button
@@ -158,9 +245,11 @@ export function ActionBar({
   }
 
   const isConcede = glassTenths === 0;
+  const pourDisabled = bottleTenths <= 0 || isGlassFull;
 
   return (
     <div className="action-bar">
+      {renderMeters()}
       <div className="action-row">
         <button
           type="button"
@@ -171,31 +260,39 @@ export function ActionBar({
               '--btn-glow': flavor.glow,
             } as React.CSSProperties
           }
-          disabled={bottleTenths <= 0}
+          disabled={pourDisabled}
           onPointerDown={handlePointerDown}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
           onLostPointerCapture={handlePointerUp}
           onContextMenu={(e) => e.preventDefault()}
         >
-          <span>{bottleTenths <= 0 ? 'BOTTLE EMPTY' : 'HOLD TO POUR'}</span>
+          <span>
+            {bottleTenths <= 0
+              ? 'BOTTLE EMPTY'
+              : isGlassFull
+                ? 'GLASS FULL (300 mL)'
+                : 'HOLD TO POUR'}
+          </span>
           <small>
             {bottleTenths <= 0
               ? 'No liquid remaining'
-              : 'Hold mouse, touch, or Spacebar'}
+              : isGlassFull
+                ? 'Capped at 300 mL — ready to lock in'
+                : 'Hold mouse, touch, or Spacebar'}
           </small>
         </button>
 
         <button
           type="button"
           className="drip-btn"
-          disabled={bottleTenths <= 0 || isPouring}
+          disabled={pourDisabled || isPouring}
           onClick={onDrip}
-          title="Add a tiny ~2.5 mL precision splash (D key)"
+          title="Add a tiny 2.5 mL precision splash (D key)"
         >
           <Droplets size={16} />
           <span>+ DRIP</span>
-          <small>D KEY</small>
+          <small>2.5 mL</small>
         </button>
 
         <button
@@ -217,7 +314,7 @@ export function ActionBar({
         </button>
       </div>
       <div className="action-hint">
-        Pause anytime to judge your level by eye — you can always top up, never pour back.
+        600 mL bottle · 300 mL glass cap (no overflow). Pause anytime to top up — never pour back.
       </div>
     </div>
   );

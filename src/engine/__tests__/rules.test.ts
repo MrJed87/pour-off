@@ -43,43 +43,58 @@ describe('POUR OFF core game rules', () => {
     expect(() => resolveRound(state, 100, 100)).toThrow();
   });
 
-  it('does NOT auto-lose when a player empties their bottle early', () => {
+  it('caps normal-round pours at 300 mL (half of 600 mL bottle) with zero overflow', () => {
     const start = createMatchState({ mode: 'ai', visibility: 'hidden' });
-    const r1 = resolveRound(start, BOTTLE_CAPACITY_TENTHS, 100).nextState;
-    expect(r1.remaining.p1).toBe(0);
-    expect(r1.score).toEqual({ p1: 1, p2: 0 });
-    expect(r1.winner).toBeNull();
+    expect(BOTTLE_CAPACITY_TENTHS).toBe(6000);
+    expect(GLASS_CAPACITY_TENTHS).toBe(3000);
+    expect(getMaxPourTenths(start, 'p1')).toBe(3000);
+
+    const { nextState, record } = resolveRound(start, 4500, 1000);
+    expect(record.p1Pour).toBe(3000);
+    expect(nextState.remaining.p1).toBe(3000);
+    expect(nextState.remaining.p2).toBe(5000);
+  });
+
+  it('does NOT auto-lose when a player empties their 600 mL bottle early across two 300 mL pours', () => {
+    const start = createMatchState({ mode: 'ai', visibility: 'hidden' });
+    const r1 = resolveRound(start, 3000, 100).nextState;
+    const r2 = resolveRound(r1, 3000, 100).nextState;
+    expect(r2.remaining.p1).toBe(0);
+    expect(r2.score).toEqual({ p1: 2, p2: 0 });
+    expect(r2.winner).toBeNull();
 
     // Opponent sweeps remaining rounds with tiny pours
-    let s = r1;
+    let s = r2;
     for (let i = 0; i < 5; i++) {
       expect(getMaxPourTenths(s, 'p1')).toBe(0);
       s = resolveRound(s, 0, 20).nextState;
     }
-    expect(s.score).toEqual({ p1: 1, p2: 5 });
+    expect(s.score).toEqual({ p1: 2, p2: 5 });
     expect(s.winner).toBe('p2');
   });
 
-  it('enters 4-4 sudden death and automatically dumps entire remaining bottles', () => {
+  it('enters 4-4 sudden death and compares full remaining bottles even when > 300 mL', () => {
     let s = createMatchState({ mode: 'ai', visibility: 'hidden' });
-    // P1 wins 4 rounds pouring 800 each (spent 3200, left 2710)
-    // P2 wins 4 rounds pouring 700 each (spent 2800, left 3110)
+    // P1 wins 4 rounds pouring 600 each (spent 2400, left 3600 = 360.0 mL > 300 mL glass!)
+    // P2 wins 4 rounds pouring 500 each (spent 2000, left 4000 = 400.0 mL > 300 mL glass!)
     for (let i = 0; i < 4; i++) {
-      s = resolveRound(s, 800, 0).nextState;
+      s = resolveRound(s, 600, 0).nextState;
     }
     for (let i = 0; i < 4; i++) {
-      s = resolveRound(s, 0, 700).nextState;
+      s = resolveRound(s, 0, 500).nextState;
     }
     expect(s.score).toEqual({ p1: 4, p2: 4 });
     expect(isSuddenDeath(s)).toBe(true);
-    expect(getMinPourTenths(s, 'p1')).toBe(s.remaining.p1);
-    expect(getMinPourTenths(s, 'p2')).toBe(s.remaining.p2);
+    expect(getMinPourTenths(s, 'p1')).toBe(3600);
+    expect(getMaxPourTenths(s, 'p1')).toBe(3600);
+    expect(getMinPourTenths(s, 'p2')).toBe(4000);
+    expect(getMaxPourTenths(s, 'p2')).toBe(4000);
 
     // Even if raw inputs are lower, sudden death dumps full remaining bottles
     const { nextState, record } = resolveRound(s, 100, 100);
     expect(record.isSuddenDeath).toBe(true);
-    expect(record.p1Pour).toBe(BOTTLE_CAPACITY_TENTHS - 3200);
-    expect(record.p2Pour).toBe(BOTTLE_CAPACITY_TENTHS - 2800);
+    expect(record.p1Pour).toBe(3600);
+    expect(record.p2Pour).toBe(4000);
     expect(nextState.remaining).toEqual({ p1: 0, p2: 0 });
     expect(nextState.winner).toBe('p2');
     expect(nextState.score).toEqual({ p1: 4, p2: 5 });
@@ -97,13 +112,21 @@ describe('POUR OFF core game rules', () => {
     expect(nextState.winner).toBe('draw');
   });
 
-  it('treats exact non-zero ties as Push (no point, liquid spent)', () => {
+  it('only ties when pours match to the exact 0.1 mL (10.1 vs 10.2 is NOT a tie)', () => {
     const start = createMatchState({ mode: 'ai', visibility: 'hidden' });
-    const { nextState, record } = resolveRound(start, 1000, 1002);
-    expect(record.outcome).toBe('tie_push');
-    expect(nextState.score).toEqual({ p1: 0, p2: 0 });
-    expect(nextState.remaining.p1).toBe(BOTTLE_CAPACITY_TENTHS - 1000);
-    expect(nextState.remaining.p2).toBe(BOTTLE_CAPACITY_TENTHS - 1002);
+
+    // 10.1 mL vs 10.2 mL -> P2 wins by +0.1 mL!
+    const closeWin = resolveRound(start, 101, 102);
+    expect(closeWin.record.outcome).toBe('p2');
+    expect(closeWin.record.marginTenths).toBe(1);
+    expect(closeWin.nextState.score).toEqual({ p1: 0, p2: 1 });
+
+    // 10.2 mL vs 10.2 mL -> Exact tie Push (no point, liquid spent)
+    const exactTie = resolveRound(start, 102, 102);
+    expect(exactTie.record.outcome).toBe('tie_push');
+    expect(exactTie.nextState.score).toEqual({ p1: 0, p2: 0 });
+    expect(exactTie.nextState.remaining.p1).toBe(BOTTLE_CAPACITY_TENTHS - 102);
+    expect(exactTie.nextState.remaining.p2).toBe(BOTTLE_CAPACITY_TENTHS - 102);
   });
 
   it('handles 0-0 standoffs and enforces anti-stall rule after 2 consecutive standoffs', () => {
@@ -125,12 +148,13 @@ describe('POUR OFF core game rules', () => {
   });
 
   it('resolves double-depletion cleanly without infinite loop', () => {
-    const s = createMatchState({ mode: 'local', visibility: 'visible' });
-    // Both dump full bottle on round 1 -> tie_push -> both at 0 remaining
-    const r = resolveRound(s, BOTTLE_CAPACITY_TENTHS, BOTTLE_CAPACITY_TENTHS);
+    let s = createMatchState({ mode: 'local', visibility: 'visible' });
+    // Both dump 300 mL twice -> two tie_push rounds -> both at 0 remaining
+    s = resolveRound(s, 3000, 3000).nextState;
+    const r = resolveRound(s, 3000, 3000);
     expect(r.nextState.remaining).toEqual({ p1: 0, p2: 0 });
     expect(r.nextState.winner).toBe('draw');
-    expect(GLASS_CAPACITY_TENTHS).toBeGreaterThan(BOTTLE_CAPACITY_TENTHS);
+    expect(BOTTLE_CAPACITY_TENTHS).toBe(GLASS_CAPACITY_TENTHS * 2);
   });
 });
 
@@ -146,28 +170,23 @@ describe('AI strategy engine', () => {
 
   it('sweeps with a tiny splash when opponent has 0 mL remaining', () => {
     let s = createMatchState({ mode: 'ai', visibility: 'hidden', aiDifficulty: 'tactician' });
-    s = resolveRound(s, BOTTLE_CAPACITY_TENTHS, 100).nextState;
+    s = resolveRound(s, 3000, 100).nextState;
+    s = resolveRound(s, 3000, 100).nextState;
     const bid = decideAIPour(s, 'tactician', () => 0.5);
     expect(bid).toBeGreaterThan(0);
     expect(bid).toBeLessThanOrEqual(60); // <= 6.0 mL tiny splash
   });
 
   it('executes match-point checkmate when holding more liquid than opponent', () => {
-    let s = createMatchState({ mode: 'ai', visibility: 'hidden', aiDifficulty: 'shark' });
-    // AI wins 4 rounds cheaply, P1 spent heavily
-    for (let i = 0; i < 4; i++) {
-      s = resolveRound(s, 1100, 1150).nextState;
-    }
-    // P1 left: 1510, AI left: 1310 -> give AI extra checkmate scenario:
     let s2 = createMatchState({ mode: 'ai', visibility: 'hidden', aiDifficulty: 'shark' });
     s2 = resolveRound(s2, 2500, 0).nextState;
     for (let i = 0; i < 4; i++) {
       s2 = resolveRound(s2, 400, 450).nextState;
     }
-    // P1 left = 1810, AI left = 4110, AI has 4 wins!
+    // P1 left = 1900 (190 mL), AI left = 4200 (420 mL), AI has 4 wins!
     const bid = decideAIPour(s2, 'shark', () => 0.5);
     expect(bid).toBeGreaterThan(s2.remaining.p1);
-    expect(bid).toBeLessThanOrEqual(s2.remaining.p2);
+    expect(bid).toBeLessThanOrEqual(GLASS_CAPACITY_TENTHS);
   });
 });
 

@@ -11,9 +11,12 @@ import {
   type TransportStatus,
 } from './engine/types';
 import {
+  BOTTLE_CAPACITY_TENTHS,
+  GLASS_CAPACITY_TENTHS,
   createMatchState,
   formatMl,
   getLocalFirstPourer,
+  getMaxPourTenths,
   getMinPourTenths,
   isAntiStallActive,
   isSuddenDeath,
@@ -63,7 +66,7 @@ export function App() {
 
   // Live pouring state for active player
   const [glassTenths, setGlassTenths] = useState(0);
-  const [bottleTenths, setBottleTenths] = useState(5910);
+  const [bottleTenths, setBottleTenths] = useState(BOTTLE_CAPACITY_TENTHS);
   const [isPouring, setIsPouring] = useState(false);
   const [flowIntensity, setFlowIntensity] = useState(0);
   const [dripPulseCount, setDripPulseCount] = useState(0);
@@ -109,8 +112,10 @@ export function App() {
 
   // Mutable refs for 60fps pour physics loop
   const isPouringRef = useRef(false);
+  const startRoundBottleRef = useRef(BOTTLE_CAPACITY_TENTHS);
+  const maxGlassForTurnRef = useRef(GLASS_CAPACITY_TENTHS);
   const glassRef = useRef(0);
-  const bottleRef = useRef(5910);
+  const bottleRef = useRef(BOTTLE_CAPACITY_TENTHS);
   const flowRef = useRef(0);
   const dumpingAllRef = useRef(false);
   const matchRef = useRef<MatchState | null>(null);
@@ -128,10 +133,14 @@ export function App() {
   const localSlot: PlayerSlot =
     match?.mode === 'online' && onlineRole === 'guest' ? 'p2' : 'p1';
 
-  const resetPourBuffer = useCallback((rem: number) => {
+  const resetPourBuffer = useCallback((rem: number, suddenDeath = false) => {
     isPouringRef.current = false;
     dumpingAllRef.current = false;
     flowRef.current = 0;
+    startRoundBottleRef.current = rem;
+    maxGlassForTurnRef.current = suddenDeath
+      ? rem
+      : Math.min(rem, GLASS_CAPACITY_TENTHS);
     glassRef.current = 0;
     bottleRef.current = rem;
     setIsPouring(false);
@@ -154,14 +163,15 @@ export function App() {
       onlineCommitRef.current.peerReveal = undefined;
       onlineCommitRef.current.revealedSentForRound = -1;
 
-      if (isSuddenDeath(nextMatch)) {
+      const suddenDeath = isSuddenDeath(nextMatch);
+      if (suddenDeath) {
         soundEngine.playRoundResult('sudden_death');
       }
 
       if (nextMatch.mode === 'local') {
         const first = getLocalFirstPourer(nextMatch);
         setActiveSlot(first);
-        resetPourBuffer(nextMatch.remaining[first]);
+        resetPourBuffer(nextMatch.remaining[first], suddenDeath);
         setPassCurtainSlot(first);
         setViewMode('pouring');
       } else {
@@ -169,7 +179,7 @@ export function App() {
         const slot: PlayerSlot =
           nextMatch.mode === 'online' && r === 'guest' ? 'p2' : 'p1';
         setActiveSlot(slot);
-        resetPourBuffer(nextMatch.remaining[slot]);
+        resetPourBuffer(nextMatch.remaining[slot], suddenDeath);
         setPassCurtainSlot(null);
         setViewMode('pouring');
       }
@@ -188,8 +198,12 @@ export function App() {
 
       const activeDump = dumpingAllRef.current;
       const pouring = isPouringRef.current || activeDump;
+      const maxAllowed = activeDump
+        ? startRoundBottleRef.current
+        : maxGlassForTurnRef.current;
+      const roomLeft = Math.max(0, maxAllowed - glassRef.current);
 
-      if (pouring && bottleRef.current > 0) {
+      if (pouring && bottleRef.current > 0 && roomLeft > 0) {
         // Ramp flow smoothly up to 1.0 (faster when dumping all in 4-4)
         const ramp = activeDump ? 9.0 : 4.5;
         flowRef.current = Math.min(1, flowRef.current + dt * ramp);
@@ -198,15 +212,16 @@ export function App() {
         flowRef.current = Math.max(0, flowRef.current - dt * 7.5);
       }
 
-      if (flowRef.current > 0.02 && bottleRef.current > 0) {
+      if (flowRef.current > 0.02 && bottleRef.current > 0 && roomLeft > 0) {
         const speedMult = activeDump ? 2.4 : 1.0;
         const glugMod = 1 + Math.sin(now * 0.024) * 0.12;
         const delta = Math.min(
+          roomLeft,
           bottleRef.current,
           POUR_RATE_TENTHS_PER_SEC * speedMult * flowRef.current * glugMod * dt,
         );
-        bottleRef.current = Math.max(0, bottleRef.current - delta);
-        glassRef.current += delta;
+        glassRef.current = Math.min(maxAllowed, glassRef.current + delta);
+        bottleRef.current = Math.max(0, startRoundBottleRef.current - glassRef.current);
 
         setBottleTenths(Math.round(bottleRef.current));
         setGlassTenths(Math.round(glassRef.current));
@@ -214,20 +229,25 @@ export function App() {
 
         soundEngine.updatePour(
           true,
-          glassRef.current / 6000,
+          Math.min(1, glassRef.current / GLASS_CAPACITY_TENTHS),
           flowRef.current,
         );
 
-        if (bottleRef.current <= 0.5) {
-          bottleRef.current = 0;
-          setBottleTenths(0);
+        if (maxAllowed - glassRef.current <= 0.5 || bottleRef.current <= 0.5) {
+          glassRef.current = maxAllowed;
+          bottleRef.current = Math.max(0, startRoundBottleRef.current - maxAllowed);
+          setGlassTenths(Math.round(glassRef.current));
+          setBottleTenths(Math.round(bottleRef.current));
+          flowRef.current = 0;
+          setFlowIntensity(0);
           dumpingAllRef.current = false;
           isPouringRef.current = false;
           setIsPouring(false);
           soundEngine.stopPour();
         }
       } else {
-        if (flowRef.current === 0) {
+        if (flowRef.current === 0 || roomLeft <= 0) {
+          flowRef.current = 0;
           setFlowIntensity(0);
           soundEngine.stopPour();
         }
@@ -315,7 +335,7 @@ export function App() {
         pourUnits: oc.peerReveal.pourUnits,
         salt: oc.peerReveal.salt,
         expectedHash: oc.peerCommit.hash,
-        maxAllowedUnits: m.remaining[peerSlot],
+        maxAllowedUnits: getMaxPourTenths(m, peerSlot),
       });
       if (!ok) {
         // Hash mismatch or tampered pour — clamp safely
@@ -583,7 +603,13 @@ export function App() {
   };
 
   const handlePourStart = useCallback(() => {
-    if (viewMode !== 'pouring' || bottleRef.current <= 0) return;
+    if (
+      viewMode !== 'pouring' ||
+      bottleRef.current <= 0 ||
+      glassRef.current >= maxGlassForTurnRef.current
+    ) {
+      return;
+    }
     isPouringRef.current = true;
     setIsPouring(true);
   }, [viewMode]);
@@ -594,14 +620,15 @@ export function App() {
   }, []);
 
   const handleDrip = useCallback(() => {
-    if (viewMode !== 'pouring' || bottleRef.current <= 0) return;
-    const amt = Math.min(bottleRef.current, DRIP_AMOUNT_TENTHS);
-    bottleRef.current = Math.max(0, bottleRef.current - amt);
-    glassRef.current += amt;
+    const roomLeft = Math.max(0, maxGlassForTurnRef.current - glassRef.current);
+    if (viewMode !== 'pouring' || bottleRef.current <= 0 || roomLeft <= 0) return;
+    const amt = Math.min(bottleRef.current, roomLeft, DRIP_AMOUNT_TENTHS);
+    glassRef.current = Math.min(maxGlassForTurnRef.current, glassRef.current + amt);
+    bottleRef.current = Math.max(0, startRoundBottleRef.current - glassRef.current);
     setBottleTenths(Math.round(bottleRef.current));
     setGlassTenths(Math.round(glassRef.current));
     setDripPulseCount((c) => c + 1);
-    soundEngine.playDrip(glassRef.current / 6000);
+    soundEngine.playDrip(Math.min(1, glassRef.current / GLASS_CAPACITY_TENTHS));
   }, [viewMode]);
 
   const handleDumpAll = useCallback(() => {
@@ -633,7 +660,7 @@ export function App() {
         localFirstPourRef.current = { slot: activeSlot, amount: poured };
         const secondSlot: PlayerSlot = activeSlot === 'p1' ? 'p2' : 'p1';
         setActiveSlot(secondSlot);
-        resetPourBuffer(m.remaining[secondSlot]);
+        resetPourBuffer(m.remaining[secondSlot], isSuddenDeath(m));
         setPassCurtainSlot(secondSlot);
       } else {
         const first = localFirstPourRef.current;
@@ -914,6 +941,55 @@ export function App() {
     return null;
   };
 
+  // Live always-visible liquid meters for YOUR bottle & cup
+  const meterState = (() => {
+    if (!match) {
+      return {
+        show: false,
+        bottleLabel: 'YOUR BOTTLE',
+        glassLabel: 'YOUR GLASS',
+        bottleVal: 0,
+        glassVal: 0,
+      };
+    }
+    if (viewMode === 'revealing' && revealRecord) {
+      // In Pass & Play with Hidden Bottles, don't leak remaining bottle on shared reveal screen
+      if (match.mode === 'local' && match.visibility === 'hidden') {
+        return {
+          show: false,
+          bottleLabel: 'BOTTLE',
+          glassLabel: 'GLASS',
+          bottleVal: 0,
+          glassVal: 0,
+        };
+      }
+      const myRemAfter =
+        localSlot === 'p1'
+          ? revealRecord.p1RemainingAfter
+          : revealRecord.p2RemainingAfter;
+      const myPour =
+        localSlot === 'p1' ? revealRecord.p1Pour : revealRecord.p2Pour;
+      return {
+        show: true,
+        bottleLabel: match.mode === 'local' ? `${match.p1Name.toUpperCase()} BOTTLE` : 'YOUR BOTTLE',
+        glassLabel: match.mode === 'local' ? `${match.p1Name.toUpperCase()} GLASS` : 'YOUR GLASS',
+        bottleVal: myRemAfter,
+        glassVal: myPour,
+      };
+    }
+    const ownerLabel =
+      match.mode === 'local'
+        ? (activeSlot === 'p1' ? match.p1Name : match.p2Name).toUpperCase()
+        : 'YOUR';
+    return {
+      show: true,
+      bottleLabel: `${ownerLabel} BOTTLE`,
+      glassLabel: `${ownerLabel} GLASS`,
+      bottleVal: bottleTenths,
+      glassVal: glassTenths,
+    };
+  })();
+
   const activeFlavor =
     match && activeSlot === 'p2' ? match.p2Flavor : match?.p1Flavor ?? p1Flavor;
   const minPourRequired = match ? getMinPourTenths(match, activeSlot) : 0;
@@ -945,6 +1021,7 @@ export function App() {
     }
     return isSuddenDeath(match);
   })();
+  const isGlassFull = !displaySuddenDeath && glassTenths >= GLASS_CAPACITY_TENTHS;
 
   return (
     <div className="app-shell">
@@ -1054,12 +1131,18 @@ export function App() {
             isPouring={isPouring}
             glassTenths={glassTenths}
             bottleTenths={bottleTenths}
-            isSuddenDeath={isSuddenDeath(match)}
+            isGlassFull={isGlassFull}
+            isSuddenDeath={displaySuddenDeath}
             antiStallRequired={isAntiStallActive(match)}
             canLockIn={canLockIn}
             revealSettled={revealSettled}
             waitingNextOnline={waitingNextOnline}
             matchEnded={match.winner !== null}
+            showMeters={meterState.show}
+            meterBottleLabel={meterState.bottleLabel}
+            meterGlassLabel={meterState.glassLabel}
+            meterBottleTenths={meterState.bottleVal}
+            meterGlassTenths={meterState.glassVal}
             onPourStart={handlePourStart}
             onPourEnd={handlePourEnd}
             onDrip={handleDrip}

@@ -1,5 +1,6 @@
 import {
   BOTTLE_CAPACITY_TENTHS,
+  GLASS_CAPACITY_TENTHS,
   WINS_TO_VICTORY,
   clampPourTenths,
   getMinPourTenths,
@@ -78,17 +79,18 @@ export function decideAIPour(
     return clampPourTenths(state, 'p2', splash);
   }
 
-  // 2. Match-point checkmate: AI needs 1 win and has more liquid than opponent!
+  // 2. Match-point checkmate: AI needs 1 win and can beat opponent's max possible pour!
+  const estP1MaxBid = Math.min(estP1Rem, GLASS_CAPACITY_TENTHS);
   if (aiWinsNeeded === 1) {
-    if (aiRem > estP1Rem + 20) {
-      // Pour slightly above estimated opponent remaining (or all-in if close)
+    if (aiRem > estP1MaxBid + 20 && estP1MaxBid < GLASS_CAPACITY_TENTHS) {
+      // Pour slightly above estimated opponent max pour
       const checkmate =
         difficulty === 'rookie'
-          ? aiRem
-          : Math.min(aiRem, estP1Rem + Math.round(randRange(80, 220, rng)));
+          ? Math.min(aiRem, GLASS_CAPACITY_TENTHS)
+          : Math.min(aiRem, GLASS_CAPACITY_TENTHS, estP1MaxBid + Math.round(randRange(80, 220, rng)));
       return clampPourTenths(state, 'p2', checkmate);
     }
-    // If behind on liquid at match point: either go all-in or throw a sneaky bluff concede if P1 isn't at match point
+    // If behind on liquid at match point: either go max glass or throw a sneaky bluff concede if P1 isn't at match point
     if (p1WinsNeeded > 1 && difficulty !== 'rookie' && rng() < 0.25) {
       return clampPourTenths(
         state,
@@ -96,7 +98,7 @@ export function decideAIPour(
         minPour > 0 ? minPour : rng() < 0.5 ? 0 : Math.round(randRange(18, 45, rng)),
       );
     }
-    return clampPourTenths(state, 'p2', aiRem);
+    return clampPourTenths(state, 'p2', Math.min(aiRem, GLASS_CAPACITY_TENTHS));
   }
 
   // 3. Opponent is at match point (4 wins) — AI MUST defend or lose immediately!
@@ -185,9 +187,12 @@ export function decideAIPour(
     }
   }
 
-  // Never needlessly pour more than opponent's estimated entire bottle + small margin
+  // Never needlessly pour more than opponent's max possible normal-round pour + small margin
   if (difficulty !== 'rookie') {
-    const cap = estP1Rem + Math.round(randRange(120, 280, rng));
+    const cap = Math.min(
+      GLASS_CAPACITY_TENTHS,
+      estP1MaxBid + Math.round(randRange(120, 280, rng)),
+    );
     rawBid = Math.min(rawBid, cap);
   }
 

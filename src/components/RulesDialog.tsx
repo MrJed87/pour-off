@@ -54,14 +54,15 @@ export function RulesDialog({ open, onClose }: RulesDialogProps) {
         <ul>
           <li>
             <strong>First to 5 Wins:</strong> Matches last 5 to 9 rounds. Both
-            players start at 0–0 with one identical full <strong>591 mL</strong>{' '}
+            players start at 0–0 with one identical full <strong>600 mL</strong>{' '}
             bottle and <strong>zero refills</strong>.
           </li>
           <li>
             <strong>Blind Pours:</strong> Every round starts with empty clear,
-            straight-sided tall glasses behind an opaque sight-and-sound
-            divider. Pour any amount by eye—you may pause, inspect, and add
-            more, or concede with 0 mL—never pour liquid back.
+            straight-sided <strong>300 mL</strong> tall glasses behind an opaque
+            sight-and-sound divider. Your own bottle and cup mL are always
+            displayed live—pause, inspect, and add more, or concede with 0 mL,
+            never pouring liquid back.
           </li>
           <li>
             <strong>Simultaneous Reveal:</strong> Once both lock in, the divider
@@ -98,9 +99,12 @@ export function RulesDialog({ open, onClose }: RulesDialogProps) {
         <h2>Official Edge-Case Rulings</h2>
         <ul>
           <li>
-            <strong>Exact Ties (&le; 0.2 mL):</strong> Non-zero ties are a{' '}
-            <strong>Push</strong>—no point awarded, and both pours stay spent.
-            An exact tie in 4–4 Sudden Death is an official{' '}
+            <strong>Exact Ties (Same 0.1 mL):</strong> Ties only happen when
+            both pours match to the exact tenth of a mL (e.g.{' '}
+            <strong>10.2 mL</strong> vs. <strong>10.2 mL</strong>—even a 0.1
+            mL edge like 10.2 vs. 10.1 wins!). Non-zero exact ties are a{' '}
+            <strong>Push</strong> (no point awarded, liquid stays spent); an
+            exact tie in 4–4 Sudden Death is an official{' '}
             <strong>4–4 Deadlock Draw</strong>.
           </li>
           <li>
@@ -110,9 +114,11 @@ export function RulesDialog({ open, onClose }: RulesDialogProps) {
             drop (1.0 mL) from any player who still has liquid.
           </li>
           <li>
-            <strong>Glass Capacity:</strong> Each tall glass holds{' '}
-            <strong>600 mL</strong> (larger than a full 591 mL bottle), so even
-            a full-bottle dump fits cleanly with zero overflow.
+            <strong>Glass Capacity (300 mL Cap):</strong> Each tall glass holds{' '}
+            <strong>300 mL</strong> (half of your 600 mL bottle). Pouring stops
+            cleanly at 300.0 mL—you cannot overflow. In 4–4 Sudden Death, your
+            entire remaining bottle is counted even if above 300 mL so whoever
+            conserved more always wins.
           </li>
           <li>
             <strong>Pour Order:</strong> Online &amp; vs. AI rounds are{' '}
