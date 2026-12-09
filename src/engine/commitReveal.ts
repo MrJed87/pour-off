@@ -1,5 +1,3 @@
-import type { PlayerSlot } from './types';
-
 export function generateSalt(): string {
   const bytes = new Uint8Array(16);
   if (typeof crypto !== 'undefined' && 'getRandomValues' in crypto) {
@@ -99,7 +97,7 @@ export async function computeCommitHash(params: {
   roomCode: string;
   matchId: string;
   round: number;
-  role: PlayerSlot;
+  role: string;
   pourUnits: number;
   salt: string;
 }): Promise<string> {
@@ -118,7 +116,7 @@ export async function verifyReveal(params: {
   roomCode: string;
   matchId: string;
   round: number;
-  role: PlayerSlot;
+  role: string;
   pourUnits: number;
   salt: string;
   expectedHash: string;

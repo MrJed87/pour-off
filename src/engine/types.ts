@@ -4,7 +4,11 @@ export type FlavorId =
   | 'lime'
   | 'orange'
   | 'grape'
-  | 'berry';
+  | 'berry'
+  | 'mango'
+  | 'pink'
+  | 'mint'
+  | 'emerald';
 
 export interface FlavorDef {
   id: FlavorId;
@@ -71,11 +75,47 @@ export const FLAVORS: Record<FlavorId, FlavorDef> = {
     foam: '#a8c8ff',
     cap: '#2563eb',
   },
+  mango: {
+    id: 'mango',
+    name: 'Solar Mango',
+    primary: '#facc15',
+    deep: '#a16207',
+    glow: 'rgba(250, 204, 21, 0.44)',
+    foam: '#fef08a',
+    cap: '#eab308',
+  },
+  pink: {
+    id: 'pink',
+    name: 'Pink Melon',
+    primary: '#f472b6',
+    deep: '#be185d',
+    glow: 'rgba(244, 114, 182, 0.44)',
+    foam: '#fbcfe8',
+    cap: '#ec4899',
+  },
+  mint: {
+    id: 'mint',
+    name: 'Cool Mint',
+    primary: '#2dd4bf',
+    deep: '#0f766e',
+    glow: 'rgba(45, 212, 191, 0.44)',
+    foam: '#99f6e4',
+    cap: '#14b8a6',
+  },
+  emerald: {
+    id: 'emerald',
+    name: 'Emerald Rush',
+    primary: '#22c55e',
+    deep: '#15803d',
+    glow: 'rgba(34, 197, 94, 0.44)',
+    foam: '#bbf7d0',
+    cap: '#16a34a',
+  },
 };
 
 export const FLAVOR_LIST: FlavorDef[] = Object.values(FLAVORS);
 
-export type GameMode = 'ai' | 'local' | 'online';
+export type GameMode = 'ai' | 'local' | 'online' | 'party';
 export type BottleVisibility = 'hidden' | 'visible';
 export type AIDifficulty = 'rookie' | 'tactician' | 'shark';
 export type PlayerSlot = 'p1' | 'p2';

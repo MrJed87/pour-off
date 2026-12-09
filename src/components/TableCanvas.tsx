@@ -32,6 +32,9 @@ export interface TableCanvasProps {
   flowIntensity: number;
   /** Opponent locked in indicator during pouring/waiting */
   opponentLocked: boolean;
+  /** Optional custom divider badge copy (used in Party Mode for X/10 locked in) */
+  dividerBadgeTitle?: string;
+  dividerBadgeSubtitle?: string;
   /** Reveal record when viewMode === 'revealing' */
   revealRecord: RoundRecord | null;
   /** Triggered when a +DRIP pulse happens so surface splashes */
@@ -447,6 +450,8 @@ export function TableCanvas(props: TableCanvasProps) {
       liftProgress: number,
       opponentLocked: boolean,
       showOpponentStatus: boolean,
+      badgeTitle?: string,
+      badgeSubtitle?: string,
     ) => {
       const divW = 22;
       const divH = Math.min(stageH * 0.78, 340);
@@ -507,14 +512,15 @@ export function TableCanvas(props: TableCanvasProps) {
         ctx.font = '700 12px "DM Sans", sans-serif';
         ctx.textAlign = 'left';
         ctx.fillText(
-          opponentLocked ? '✓ LOCKED IN' : '🎧 BLIND SIDE',
+          badgeTitle ?? (opponentLocked ? '✓ LOCKED IN' : '🎧 BLIND SIDE'),
           badgeX + 12,
           badgeY - 2,
         );
         ctx.fillStyle = '#6e7f98';
         ctx.font = '500 10px "DM Sans", sans-serif';
         ctx.fillText(
-          opponentLocked ? 'Ready for reveal' : 'Audio & view blocked',
+          badgeSubtitle ??
+            (opponentLocked ? 'Ready for reveal' : 'Audio & view blocked'),
           badgeX + 12,
           badgeY + 14,
         );
@@ -798,6 +804,8 @@ export function TableCanvas(props: TableCanvasProps) {
           0,
           p.opponentLocked,
           W >= 420,
+          p.dividerBadgeTitle,
+          p.dividerBadgeSubtitle,
         );
       } else if (p.viewMode === 'revealing' && p.revealRecord) {
         glassHitRectRef.current = null;

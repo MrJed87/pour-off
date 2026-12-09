@@ -19,6 +19,11 @@ interface ActionBarProps {
   canLockIn: boolean;
   revealSettled: boolean;
   waitingNextOnline: boolean;
+  waitingNextLabel?: string;
+  waitingOpponentTitle?: string;
+  waitingOpponentSubtitle?: string;
+  canForceReveal?: boolean;
+  onForceReveal?: () => void;
   matchEnded: boolean;
   showMeters: boolean;
   meterBottleLabel: string;
@@ -46,6 +51,11 @@ export function ActionBar({
   canLockIn,
   revealSettled,
   waitingNextOnline,
+  waitingNextLabel,
+  waitingOpponentTitle,
+  waitingOpponentSubtitle,
+  canForceReveal,
+  onForceReveal,
   matchEnded,
   showMeters,
   meterBottleLabel,
@@ -158,11 +168,28 @@ export function ActionBar({
     return (
       <div className="action-bar">
         {renderMeters()}
-        <div className="action-row single">
+        <div
+          className={`action-row ${canForceReveal ? 'party-wait-row' : 'single'}`}
+        >
           <button type="button" className="lock-btn concede" disabled>
-            <span>LOCKED IN · WAITING FOR OPPONENT</span>
-            <small>Both glasses will reveal simultaneously</small>
+            <span>
+              {waitingOpponentTitle ?? 'LOCKED IN · WAITING FOR OPPONENT'}
+            </span>
+            <small>
+              {waitingOpponentSubtitle ??
+                'Both glasses will reveal simultaneously'}
+            </small>
           </button>
+          {canForceReveal && onForceReveal && (
+            <button
+              type="button"
+              className="secondary-btn"
+              onClick={onForceReveal}
+              title="Force reveal now (unlocked players count as 0 mL)"
+            >
+              FORCE REVEAL
+            </button>
+          )}
         </div>
         <div className="action-hint">
           Your pour is sealed behind the divider with a SHA-256 blind commitment.
@@ -195,7 +222,7 @@ export function ActionBar({
             >
               <span>
                 {waitingNextOnline
-                  ? 'WAITING FOR OPPONENT...'
+                  ? waitingNextLabel ?? 'WAITING FOR OPPONENT...'
                   : 'NEXT ROUND'}
               </span>
               {!waitingNextOnline && <ArrowRight size={20} />}
@@ -204,7 +231,9 @@ export function ActionBar({
         </div>
         <div className="action-hint">
           {revealSettled
-            ? 'Press Enter or click above to continue.'
+            ? waitingNextOnline
+              ? 'Host controls when the next round starts.'
+              : 'Press Enter or click above to continue.'
             : 'Lifting the divider...'}
         </div>
       </div>

@@ -96,6 +96,21 @@ export function RulesDialog({ open, onClose }: RulesDialogProps) {
           </li>
         </ul>
 
+        <h2>Party Mode (2–10 Players)</h2>
+        <ul>
+          <li>
+            <strong>Everyone Pours At Once:</strong> Up to{' '}
+            <strong>10 players</strong> join one room via shareable link or code
+            (Host can also add AI bots to fill seats).
+          </li>
+          <li>
+            <strong>Highest Pour Takes the Point:</strong> Each round reveals
+            all glasses simultaneously. The single strictly highest pour wins 1
+            point toward the room target (First to 3, 4, or 5); an exact 0.1 mL
+            tie for 1st is a Push with all liquid spent.
+          </li>
+        </ul>
+
         <h2>Official Edge-Case Rulings</h2>
         <ul>
           <li>
