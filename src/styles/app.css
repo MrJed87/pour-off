@@ -501,9 +501,15 @@
   gap: 6px;
   font-size: 0.84rem;
   font-weight: 700;
-  white-space: nowrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.player-name-row > span:not(.mini-swatch) {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .player-score-block.right .player-name-row {
