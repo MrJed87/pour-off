@@ -5,6 +5,12 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   base: './',
+  optimizeDeps: {
+    // The polyfill fetches its stylesheet relative to its own module URL, so
+    // it must be served from node_modules (dev) or next to its chunk (build,
+    // via the plugin below), not from Vite's pre-bundle cache.
+    exclude: ['input-switch-polyfill'],
+  },
   plugins: [
     react(),
     {
