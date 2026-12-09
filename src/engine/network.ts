@@ -71,6 +71,13 @@ export type RoomWirePayload =
       guestConnected: boolean;
       started: boolean;
       matchState?: MatchState;
+      /** senderId of the guest the host has seated; other guests ignore it. */
+      guestId: string;
+    }
+  | {
+      type: 'ROOM_FULL';
+      targetId: string;
+      reason: string;
     }
   | {
       type: 'GUEST_PROFILE';
@@ -117,6 +124,40 @@ export type RoomWirePayload =
       role: PlayerSlot;
     };
 
+function randomSenderId(prefix: string, length: number): string {
+  const raw =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID().replace(/-/g, '')
+      : Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+  return `${prefix}${raw.slice(0, length)}`;
+}
+
+/**
+ * Returns this tab's sender id for a room, reusing it across reloads (via
+ * sessionStorage) so a reloading player is recognised as the same seat.
+ */
+export function loadOrCreateSenderId(
+  scope: '1v1' | 'party',
+  roomCode: string,
+  prefix = '',
+  length = 12,
+): string {
+  const key = `pouroff:sid:${scope}:${roomCode}`;
+  try {
+    const existing = window.sessionStorage.getItem(key);
+    if (existing && /^[A-Za-z0-9_]{4,40}$/.test(existing)) return existing;
+  } catch {
+    // storage unavailable (private mode, sandbox) — fall through
+  }
+  const fresh = randomSenderId(prefix, length);
+  try {
+    window.sessionStorage.setItem(key, fresh);
+  } catch {
+    // ignore
+  }
+  return fresh;
+}
+
 export interface WireEnvelope {
   senderId: string;
   msgId: string;
@@ -145,10 +186,7 @@ export class OnlineRoomClient {
 
   constructor(roomCode: string, callbacks: OnlineRoomCallbacks) {
     this.roomCode = normalizeRoomCode(roomCode);
-    this.senderId =
-      typeof crypto !== 'undefined' && 'randomUUID' in crypto
-        ? crypto.randomUUID().slice(0, 12)
-        : Math.random().toString(36).slice(2, 14);
+    this.senderId = loadOrCreateSenderId('1v1', this.roomCode);
     this.topic = `pouroff/v1/rooms/${this.roomCode}/msg`;
     this.callbacks = callbacks;
 

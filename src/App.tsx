@@ -131,7 +131,10 @@ export function App() {
   const [waitingNextOnline, setWaitingNextOnline] = useState(false);
   const [waitingRematchOnline, setWaitingRematchOnline] = useState(false);
 
+  const [onlineError, setOnlineError] = useState<string | null>(null);
   const roomClientRef = useRef<OnlineRoomClient | null>(null);
+  /** senderId of the one peer we accept 1v1 messages from (host<->guest). */
+  const onlinePeerIdRef = useRef<string | null>(null);
   const onlineCommitRef = useRef<{
     myCommit?: { round: number; pourUnits: number; salt: string; hash: string };
     peerCommit?: { matchId: string; round: number; role: PlayerSlot; hash: string };
@@ -186,6 +189,10 @@ export function App() {
   const [partyTimeLeft, setPartyTimeLeft] = useState<number | null>(null);
 
   const partyClientRef = useRef<PartyRoomClient | null>(null);
+  /** Guests: senderId of the host they accept instructions from. */
+  const partyHostIdRef = useRef<string | null>(null);
+  /** Host: players removed from the lobby, who may not rejoin automatically. */
+  const partyKickedIdsRef = useRef<Set<string>>(new Set());
   const partyRoleRef = useRef(partyRole);
   partyRoleRef.current = partyRole;
   const partyPlayersRef = useRef(partyPlayers);
@@ -498,6 +505,7 @@ export function App() {
         guestConnected: true,
         started,
         matchState: currentMatch,
+        guestId: onlinePeerIdRef.current ?? '',
       });
     },
     [],
@@ -511,6 +519,8 @@ export function App() {
       setRoomCode(clean);
       setOnlineRole(role);
       setPeerConnected(false);
+      setOnlineError(null);
+      onlinePeerIdRef.current = null;
       setTransportStatus('connecting');
       setMode('online');
 
@@ -527,7 +537,52 @@ export function App() {
         onStatusChange: (status) => {
           setTransportStatus(status);
         },
-        onMessage: (payload: RoomWirePayload) => {
+        onMessage: (payload: RoomWirePayload, senderId: string) => {
+          // ---- Sender binding: one seated peer per room ----
+          if (role === 'host') {
+            if (payload.type === 'JOIN_REQ') {
+              if (onlinePeerIdRef.current === null) {
+                onlinePeerIdRef.current = senderId;
+              } else if (onlinePeerIdRef.current !== senderId) {
+                client.send({
+                  type: 'ROOM_FULL',
+                  targetId: senderId,
+                  reason: 'This room already has two players.',
+                });
+                return;
+              }
+            } else if (senderId !== onlinePeerIdRef.current) {
+              return;
+            }
+            // Messages the guest may legitimately send
+            if (
+              payload.type === 'ROOM_STATE' ||
+              payload.type === 'START_MATCH' ||
+              payload.type === 'ROOM_FULL'
+            ) {
+              return;
+            }
+          } else {
+            if (payload.type === 'ROOM_FULL') {
+              if (payload.targetId === client.senderId && !onlinePeerIdRef.current) {
+                setOnlineError(payload.reason);
+              }
+              return;
+            }
+            if (payload.type === 'ROOM_STATE') {
+              // Host is seating someone else — not us.
+              if (payload.guestId && payload.guestId !== client.senderId) return;
+              if (onlinePeerIdRef.current === null) {
+                onlinePeerIdRef.current = senderId;
+                setOnlineError(null);
+              }
+            }
+            if (senderId !== onlinePeerIdRef.current) return;
+            if (payload.type === 'JOIN_REQ' || payload.type === 'GUEST_PROFILE') {
+              return;
+            }
+          }
+
           if (payload.type === 'JOIN_REQ' && role === 'host') {
             setPeerConnected(true);
             if (payload.guestFlavor !== p1FlavorRef.current) {
@@ -651,6 +706,10 @@ export function App() {
             }
           } else if (payload.type === 'LEAVE') {
             setPeerConnected(false);
+            if (role === 'host' && !matchRef.current) {
+              // Free the seat so someone else can join the lobby.
+              onlinePeerIdRef.current = null;
+            }
           }
         },
       });
@@ -866,6 +925,8 @@ export function App() {
       roomClientRef.current = null;
 
       const clean = normalizeRoomCode(code);
+      partyHostIdRef.current = null;
+      partyKickedIdsRef.current = new Set();
       setMode(format);
       setPartyRole(role);
       partyRoleRef.current = role;
@@ -901,12 +962,42 @@ export function App() {
         onStatusChange: (status) => {
           setPartyTransportStatus(status);
         },
-        onMessage: (payload: PartyWirePayload) => {
+        onMessage: (payload: PartyWirePayload, senderId: string) => {
+          // ---- Sender binding ----
+          if (role === 'host') {
+            // Players may only speak for themselves.
+            if ('playerId' in payload && payload.playerId !== senderId) return;
+            if (
+              payload.type !== 'PARTY_JOIN_REQ' &&
+              !partyPlayersRef.current.some((p) => p.id === senderId && !p.isBot)
+            ) {
+              return;
+            }
+          } else {
+            if (partyHostIdRef.current === null && payload.type === 'PARTY_ROSTER') {
+              const claimsHost = payload.players.some(
+                (p) => p.isHost && p.id === senderId,
+              );
+              if (!claimsHost) return;
+              partyHostIdRef.current = senderId;
+            }
+            // Guests only take instructions from the seated host.
+            if (senderId !== partyHostIdRef.current) return;
+          }
+
           if (payload.type === 'PARTY_JOIN_REQ' && role === 'host') {
             const current = partyPlayersRef.current;
             const existing = current.find((p) => p.id === payload.playerId);
             if (existing) {
               broadcastPartyRoster(current);
+              return;
+            }
+            if (partyKickedIdsRef.current.has(payload.playerId)) {
+              client.send({
+                type: 'PARTY_ROOM_FULL',
+                targetPlayerId: payload.playerId,
+                reason: 'The host removed you from this room.',
+              });
               return;
             }
             if (partyMatchRef.current) {
@@ -1203,6 +1294,7 @@ export function App() {
     setPartyRoomCode(null);
     setPartyRole(null);
     partyRoleRef.current = null;
+    partyHostIdRef.current = null;
     setPartyPlayers([]);
     partyPlayersRef.current = [];
     setPartyMatch(null);
@@ -1333,6 +1425,8 @@ export function App() {
 
   const handleRemovePartyPlayer = (playerId: string) => {
     if (partyRoleRef.current !== 'host') return;
+    const removed = partyPlayersRef.current.find((p) => p.id === playerId);
+    if (removed && !removed.isBot) partyKickedIdsRef.current.add(playerId);
     const nextList = partyPlayersRef.current.filter((p) => p.id !== playerId);
     setPartyPlayers(nextList);
     partyPlayersRef.current = nextList;
@@ -1497,7 +1591,7 @@ export function App() {
 
   // Guest periodic JOIN_REQ until connected to host
   useEffect(() => {
-    if (onlineRole !== 'guest' || !roomCode || peerConnected) return;
+    if (onlineRole !== 'guest' || !roomCode || peerConnected || onlineError) return;
     const sendJoin = () => {
       roomClientRef.current?.send({
         type: 'JOIN_REQ',
@@ -1508,7 +1602,7 @@ export function App() {
     sendJoin();
     const id = window.setInterval(sendJoin, 1200);
     return () => window.clearInterval(id);
-  }, [onlineRole, roomCode, peerConnected, transportStatus]);
+  }, [onlineRole, roomCode, peerConnected, onlineError, transportStatus]);
 
   // Host syncs lobby setting changes immediately
   useEffect(() => {
@@ -1542,6 +1636,8 @@ export function App() {
     setRoomCode(null);
     setOnlineRole(null);
     setPeerConnected(false);
+    setOnlineError(null);
+    onlinePeerIdRef.current = null;
     setTransportStatus('idle');
     try {
       const u = new URL(window.location.href);
@@ -2109,6 +2205,7 @@ export function App() {
           roomCode={roomCode}
           transportStatus={transportStatus}
           peerConnected={peerConnected}
+          onlineError={onlineError}
           onCreateRoom={() => connectOnlineRoom(generateRoomCode(), 'host')}
           onJoinRoom={(code) => connectOnlineRoom(code, 'guest')}
           onLeaveRoom={handleLeaveRoom}

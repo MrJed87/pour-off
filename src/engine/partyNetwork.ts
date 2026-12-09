@@ -1,5 +1,5 @@
 import mqtt, { type MqttClient } from 'mqtt';
-import { MQTT_BROKERS, normalizeRoomCode } from './network';
+import { MQTT_BROKERS, loadOrCreateSenderId, normalizeRoomCode } from './network';
 import type { PartyFormat, PartyWirePayload } from './partyTypes';
 import type { TransportStatus } from './types';
 
@@ -62,10 +62,7 @@ export class PartyRoomClient {
 
   constructor(roomCode: string, callbacks: PartyRoomCallbacks) {
     this.roomCode = normalizeRoomCode(roomCode);
-    this.senderId =
-      typeof crypto !== 'undefined' && 'randomUUID' in crypto
-        ? `p_${crypto.randomUUID().slice(0, 10)}`
-        : `p_${Math.random().toString(36).slice(2, 12)}`;
+    this.senderId = loadOrCreateSenderId('party', this.roomCode, 'p_', 10);
     this.topic = `pouroff/v1/party/${this.roomCode}/msg`;
     this.callbacks = callbacks;
 
