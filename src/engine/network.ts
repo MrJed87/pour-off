@@ -1,3 +1,4 @@
+import type { Identity } from './envelopeCrypto';
 import { RoomTransport } from './roomTransport';
 import { isRoomWirePayload } from './wireSchema';
 import type {
@@ -12,7 +13,7 @@ const ROOM_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 
 export { MQTT_BROKERS } from './roomTransport';
 
-export function generateRoomCode(length = 5): string {
+export function generateRoomCode(length = 6): string {
   const bytes = new Uint8Array(length);
   if (typeof crypto !== 'undefined' && 'getRandomValues' in crypto) {
     crypto.getRandomValues(bytes);
@@ -33,11 +34,18 @@ export function normalizeRoomCode(raw: string): string {
     .slice(0, 8);
 }
 
+/** Keeps a `#h=<host id>` pin from the current URL so invites carry it. */
+export function hostPinHash(): string {
+  if (typeof window === 'undefined') return '';
+  const m = /(?:^#|&)(h=[A-Za-z0-9_-]{22})(?:&|$)/.exec(window.location.hash);
+  return m ? `#${m[1]}` : '';
+}
+
 export function buildRoomInviteUrl(roomCode: string): string {
   if (typeof window === 'undefined') return `?room=${roomCode}`;
   const url = new URL(window.location.href);
   url.search = '';
-  url.hash = '';
+  url.hash = hostPinHash();
   url.searchParams.set('room', roomCode);
   return url.toString();
 }
@@ -121,40 +129,6 @@ export type RoomWirePayload =
       role: PlayerSlot;
     };
 
-function randomSenderId(prefix: string, length: number): string {
-  const raw =
-    typeof crypto !== 'undefined' && 'randomUUID' in crypto
-      ? crypto.randomUUID().replace(/-/g, '')
-      : Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
-  return `${prefix}${raw.slice(0, length)}`;
-}
-
-/**
- * Returns this tab's sender id for a room, reusing it across reloads (via
- * sessionStorage) so a reloading player is recognised as the same seat.
- */
-export function loadOrCreateSenderId(
-  scope: '1v1' | 'party',
-  roomCode: string,
-  prefix = '',
-  length = 12,
-): string {
-  const key = `pouroff:sid:${scope}:${roomCode}`;
-  try {
-    const existing = window.sessionStorage.getItem(key);
-    if (existing && /^[A-Za-z0-9_]{4,40}$/.test(existing)) return existing;
-  } catch {
-    // storage unavailable (private mode, sandbox) — fall through
-  }
-  const fresh = randomSenderId(prefix, length);
-  try {
-    window.sessionStorage.setItem(key, fresh);
-  } catch {
-    // ignore
-  }
-  return fresh;
-}
-
 export interface OnlineRoomCallbacks {
   onMessage: (payload: RoomWirePayload, senderId: string, ts: number) => void;
   onStatusChange: (status: TransportStatus, brokerUrl?: string) => void;
@@ -166,14 +140,13 @@ export class OnlineRoomClient {
   readonly senderId: string;
   private readonly transport: RoomTransport<RoomWirePayload>;
 
-  constructor(roomCode: string, callbacks: OnlineRoomCallbacks) {
+  constructor(roomCode: string, identity: Identity, callbacks: OnlineRoomCallbacks) {
     this.roomCode = normalizeRoomCode(roomCode);
-    this.senderId = loadOrCreateSenderId('1v1', this.roomCode);
+    this.senderId = identity.senderId;
     this.transport = new RoomTransport<RoomWirePayload>({
-      topic: `pouroff/v1/rooms/${this.roomCode}/msg`,
-      channelName: `pouroff-room-${this.roomCode}`,
-      senderId: this.senderId,
-      clientIdPrefix: 'pouroff',
+      scope: '1v1',
+      roomCode: this.roomCode,
+      identity,
       validate: isRoomWirePayload,
       onMessage: callbacks.onMessage,
       onStatusChange: callbacks.onStatusChange,

@@ -1,4 +1,5 @@
-import { loadOrCreateSenderId, normalizeRoomCode } from './network';
+import type { Identity } from './envelopeCrypto';
+import { hostPinHash, normalizeRoomCode } from './network';
 import { RoomTransport } from './roomTransport';
 import { isPartyWirePayload } from './wireSchema';
 import type { PartyFormat, PartyWirePayload } from './partyTypes';
@@ -12,7 +13,7 @@ export function buildPartyInviteUrl(
   if (typeof window === 'undefined') return `?${param}=${roomCode}`;
   const url = new URL(window.location.href);
   url.search = '';
-  url.hash = '';
+  url.hash = hostPinHash();
   url.searchParams.set(param, roomCode);
   return url.toString();
 }
@@ -47,14 +48,13 @@ export class PartyRoomClient {
   readonly senderId: string;
   private readonly transport: RoomTransport<PartyWirePayload>;
 
-  constructor(roomCode: string, callbacks: PartyRoomCallbacks) {
+  constructor(roomCode: string, identity: Identity, callbacks: PartyRoomCallbacks) {
     this.roomCode = normalizeRoomCode(roomCode);
-    this.senderId = loadOrCreateSenderId('party', this.roomCode, 'p_', 10);
+    this.senderId = identity.senderId;
     this.transport = new RoomTransport<PartyWirePayload>({
-      topic: `pouroff/v1/party/${this.roomCode}/msg`,
-      channelName: `pouroff-party-${this.roomCode}`,
-      senderId: this.senderId,
-      clientIdPrefix: 'pouroff_party',
+      scope: 'party',
+      roomCode: this.roomCode,
+      identity,
       validate: isPartyWirePayload,
       onMessage: callbacks.onMessage,
       onStatusChange: callbacks.onStatusChange,

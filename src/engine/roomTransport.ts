@@ -1,6 +1,14 @@
 import mqtt, { type IClientOptions, type MqttClient } from 'mqtt';
 import type { TransportStatus } from './types';
-import { isId, isObj } from './wireSchema';
+import {
+  deriveRoomKeys,
+  openEnvelope,
+  sealEnvelope,
+  type Identity,
+  type RoomKeys,
+  type SealedEnvelope,
+} from './envelopeCrypto';
+import { isObj } from './wireSchema';
 
 export const MQTT_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
@@ -14,18 +22,11 @@ const DEDUPE_LIMIT = 800;
 const RECONNECT_PERIOD_MS = 4000;
 export const STICKY_RESEND_MS = 1500;
 
-export interface WireEnvelope<T> {
-  senderId: string;
-  msgId: string;
-  ts: number;
-  payload: T;
-}
-
 export interface RoomTransportOptions<T> {
-  topic: string;
-  channelName: string;
-  senderId: string;
-  clientIdPrefix: string;
+  /** Separates 1v1 and Party rooms that share a code. */
+  scope: string;
+  roomCode: string;
+  identity: Identity;
   validate: (payload: unknown) => payload is T;
   /** `ts` is the sender's clock when the envelope was first sent. */
   onMessage: (payload: T, senderId: string, ts: number) => void;
@@ -33,6 +34,9 @@ export interface RoomTransportOptions<T> {
   brokers?: readonly string[];
   /** Injected in tests; defaults to mqtt.connect. */
   connect?: (url: string, opts: IClientOptions) => MqttClient;
+  /** Injected in tests to skip PBKDF2. */
+  keys?: RoomKeys;
+  resendMs?: number;
 }
 
 interface BrokerSlot {
@@ -42,35 +46,72 @@ interface BrokerSlot {
   failedOnce: boolean;
 }
 
+interface StickyEntry {
+  timer: ReturnType<typeof setInterval> | null;
+}
+
+const randomToken = () =>
+  `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+
 /**
  * One room's message bus.
  *
  * Every client connects to *all* public brokers at once and publishes each
  * message to every broker it is connected to. Two players therefore share a
  * route as long as any single broker works for both of them, instead of
- * silently drifting onto different brokers during failover. Duplicate copies
- * are dropped by (senderId, msgId). A BroadcastChannel carries the same
- * envelopes between tabs of one browser, which also makes local testing work
- * with no network.
+ * silently drifting onto different brokers during failover. A
+ * BroadcastChannel carries the same envelopes between tabs of one browser,
+ * which also makes local testing work with no network.
+ *
+ * Envelopes are encrypted with a key derived from the room code and signed
+ * by the sender (see envelopeCrypto). The topic is derived from the room
+ * code too, so the broker never sees the code. Duplicate copies are dropped
+ * by IV before any crypto runs.
  */
 export class RoomTransport<T> {
   readonly senderId: string;
   private readonly opts: RoomTransportOptions<T>;
+  private keys: RoomKeys | null = null;
+  private topic = '';
   private slots: BrokerSlot[] = [];
   private bc: BroadcastChannel | null = null;
+  private seenIvs = new Set<string>();
   private seenIds = new Set<string>();
+  /** No longer delivering messages. */
   private closed = false;
+  /** Brokers and channel shut down. */
+  private torn = false;
   private status: TransportStatus = 'connecting';
   private activeBroker: string | undefined;
-  private sticky = new Map<string, { envelope: WireEnvelope<T>; timer: ReturnType<typeof setInterval> }>();
+  private sticky = new Map<string, StickyEntry>();
+  private readonly ready: Promise<void>;
+  private outQueue: Promise<unknown> = Promise.resolve();
+  private inQueue: Promise<unknown> = Promise.resolve();
 
   constructor(opts: RoomTransportOptions<T>) {
     this.opts = opts;
-    this.senderId = opts.senderId;
-    this.setupBroadcastChannel();
-    const brokers = opts.brokers ?? MQTT_BROKERS;
+    this.senderId = opts.identity.senderId;
+    this.ready = this.start();
+  }
+
+  private async start() {
+    try {
+      this.keys = this.opts.keys ?? (await deriveRoomKeys(this.opts.scope, this.opts.roomCode));
+    } catch {
+      this.setStatus('error', undefined);
+      return;
+    }
+    if (this.closed) return;
+    this.topic = `pouroff/v2/r/${this.keys.topicId}`;
+    this.setupBroadcastChannel(`pouroff-v2-${this.keys.topicId}`);
+    const brokers = this.opts.brokers ?? MQTT_BROKERS;
     for (const url of brokers) this.connectBroker(url);
     this.refreshStatus();
+  }
+
+  /** Resolves once keys are derived and brokers are dialling (tests). */
+  whenReady(): Promise<void> {
+    return this.ready;
   }
 
   getStatus(): TransportStatus {
@@ -81,10 +122,10 @@ export class RoomTransport<T> {
     return this.activeBroker;
   }
 
-  private setupBroadcastChannel() {
+  private setupBroadcastChannel(name: string) {
     if (typeof BroadcastChannel === 'undefined') return;
     try {
-      this.bc = new BroadcastChannel(this.opts.channelName);
+      this.bc = new BroadcastChannel(name);
       this.bc.onmessage = (event: MessageEvent) => {
         this.handleRawEnvelope(event.data);
       };
@@ -98,7 +139,8 @@ export class RoomTransport<T> {
     let client: MqttClient;
     try {
       client = connect(url, {
-        clientId: `${this.opts.clientIdPrefix}_${this.senderId}_${Math.floor(Math.random() * 1e6)}`,
+        // Random, so the broker can't link connections to a player.
+        clientId: `po_${randomToken()}`,
         clean: true,
         connectTimeout: 4500,
         reconnectPeriod: RECONNECT_PERIOD_MS,
@@ -113,7 +155,7 @@ export class RoomTransport<T> {
     client.on('connect', () => {
       if (this.closed) return;
       // Clean sessions forget subscriptions, so subscribe on every (re)connect.
-      client.subscribe(this.opts.topic, { qos: 1 }, (err) => {
+      client.subscribe(this.topic, { qos: 1 }, (err) => {
         if (this.closed) return;
         slot.subscribed = !err;
         if (err) slot.failedOnce = true;
@@ -157,70 +199,97 @@ export class RoomTransport<T> {
     } else {
       next = 'connecting';
     }
-    const url = live?.url;
+    this.setStatus(next, live?.url);
+  }
+
+  private setStatus(next: TransportStatus, url: string | undefined) {
     if (next === this.status && url === this.activeBroker) return;
     this.status = next;
     this.activeBroker = url;
     this.opts.onStatusChange(next, url);
   }
 
-  private handleRawEnvelope(raw: unknown) {
-    if (!isObj(raw)) return;
-    const { senderId, msgId, payload, ts } = raw;
-    if (!isId(senderId) || !isId(msgId)) return;
-    if (senderId === this.senderId) return;
-    if (typeof ts !== 'number' || !Number.isFinite(ts)) return;
-
-    const dedupeKey = `${senderId}:${msgId}`;
-    if (this.seenIds.has(dedupeKey)) {
-      // Refresh recency so ids that keep being re-sent are never pruned.
-      this.seenIds.delete(dedupeKey);
-      this.seenIds.add(dedupeKey);
-      return;
-    }
-    if (!this.opts.validate(payload)) return;
-    this.seenIds.add(dedupeKey);
-    if (this.seenIds.size > DEDUPE_LIMIT) {
-      const items = Array.from(this.seenIds);
-      this.seenIds = new Set(items.slice(items.length - DEDUPE_LIMIT / 2));
-    }
-
-    this.opts.onMessage(payload, senderId, ts);
+  private remember(set: Set<string>, key: string): Set<string> {
+    set.add(key);
+    if (set.size <= DEDUPE_LIMIT) return set;
+    const items = Array.from(set);
+    return new Set(items.slice(items.length - DEDUPE_LIMIT / 2));
   }
 
-  private makeEnvelope(payload: T): WireEnvelope<T> {
-    return {
-      senderId: this.senderId,
-      msgId: `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`,
-      ts: Date.now(),
-      payload,
-    };
+  private handleRawEnvelope(raw: unknown) {
+    if (this.closed || !isObj(raw) || raw.v !== 2 || typeof raw.iv !== 'string') return;
+    const iv = raw.iv;
+    if (this.seenIvs.has(iv)) {
+      // Refresh recency so envelopes that keep being re-sent stay known.
+      this.seenIvs.delete(iv);
+      this.seenIvs.add(iv);
+      return;
+    }
+    this.seenIvs = this.remember(this.seenIvs, iv);
+
+    // Process in arrival order even though opening is async.
+    this.inQueue = this.inQueue.then(async () => {
+      await this.ready;
+      if (this.closed || !this.keys) return;
+      const opened = await openEnvelope(this.keys, raw);
+      if (this.closed || !opened) return;
+      if (opened.senderId === this.senderId) return;
+      const dedupeKey = `${opened.senderId}:${opened.msgId}`;
+      if (this.seenIds.has(dedupeKey)) return;
+      if (!this.opts.validate(opened.payload)) return;
+      this.seenIds = this.remember(this.seenIds, dedupeKey);
+      try {
+        this.opts.onMessage(opened.payload, opened.senderId, opened.ts);
+      } catch (err) {
+        console.error(err);
+      }
+    });
+  }
+
+  /** Seal `payload` (in send order) and hand the result to `then`. */
+  private enqueue(payload: T, then: (sealed: SealedEnvelope) => void) {
+    const body = { senderId: this.senderId, msgId: randomToken(), ts: Date.now(), payload };
+    this.outQueue = this.outQueue
+      .then(() => this.ready)
+      .then(async () => {
+        if (this.torn || !this.keys) return;
+        const sealed = await sealEnvelope(this.keys, this.opts.identity, body);
+        this.seenIvs = this.remember(this.seenIvs, sealed.iv); // our own echo
+        then(sealed);
+      })
+      .catch(() => {});
   }
 
   send(payload: T) {
     if (this.closed) return;
-    this.publish(this.makeEnvelope(payload));
+    this.enqueue(payload, (sealed) => this.publish(sealed));
   }
 
   /**
-   * Send `payload` and keep re-publishing the *same* envelope every
+   * Send `payload` and keep re-publishing the *same* sealed envelope every
    * STICKY_RESEND_MS until `clearSticky(key)`. Receivers drop the repeats by
-   * msgId, so handlers run once, while a peer that missed the first copy
+   * IV, so handlers run once, while a peer that missed the first copy
    * (broker hiccup, brief disconnect) still gets a later one.
    */
   sendSticky(key: string, payload: T) {
     if (this.closed) return;
     this.clearSticky(key);
-    const envelope = this.makeEnvelope(payload);
-    this.publish(envelope);
-    const timer = setInterval(() => this.publish(envelope), STICKY_RESEND_MS);
-    this.sticky.set(key, { envelope, timer });
+    const entry: StickyEntry = { timer: null };
+    this.sticky.set(key, entry);
+    this.enqueue(payload, (sealed) => {
+      this.publish(sealed);
+      if (this.sticky.get(key) !== entry) return; // cleared while sealing
+      entry.timer = setInterval(
+        () => this.publish(sealed),
+        this.opts.resendMs ?? STICKY_RESEND_MS,
+      );
+    });
   }
 
   clearSticky(key: string) {
     const entry = this.sticky.get(key);
     if (!entry) return;
-    clearInterval(entry.timer);
+    if (entry.timer !== null) clearInterval(entry.timer);
     this.sticky.delete(key);
   }
 
@@ -232,14 +301,14 @@ export class RoomTransport<T> {
     for (const key of Array.from(this.sticky.keys())) this.clearSticky(key);
   }
 
-  private publish(envelope: WireEnvelope<T>) {
-    if (this.closed) return;
-    const text = JSON.stringify(envelope);
+  private publish(sealed: SealedEnvelope) {
+    if (this.torn) return;
+    const text = JSON.stringify(sealed);
 
     for (const slot of this.slots) {
       if (!slot.client.connected) continue;
       try {
-        slot.client.publish(this.opts.topic, text, { qos: 1 });
+        slot.client.publish(this.topic, text, { qos: 1 });
       } catch {
         // ignore publish errors on one broker; others still carry it
       }
@@ -247,16 +316,23 @@ export class RoomTransport<T> {
 
     if (this.bc) {
       try {
-        this.bc.postMessage(envelope);
+        this.bc.postMessage(sealed);
       } catch {
         // ignore closed channel
       }
     }
   }
 
+  /** Stops delivery now; shuts the connections once queued sends are out. */
   destroy() {
+    if (this.closed) return;
     this.clearAllSticky();
     this.closed = true;
+    void this.outQueue.finally(() => this.teardown());
+  }
+
+  private teardown() {
+    this.torn = true;
     for (const slot of this.slots) {
       try {
         slot.client.removeAllListeners();

@@ -10,6 +10,13 @@ import type {
 import { createMatchState } from '../engine/rules';
 import { computeCommitHash, generateSalt, verifyReveal } from '../engine/commitReveal';
 import {
+  NEEDS_SECURE_CONTEXT_MESSAGE,
+  loadIdentity,
+  readHostPinFromUrl,
+  writeHostPinToUrl,
+  type Identity,
+} from '../engine/envelopeCrypto';
+import {
   OnlineRoomClient,
   normalizeRoomCode,
   type RoomWirePayload,
@@ -78,6 +85,10 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
   const roomClientRef = useRef<OnlineRoomClient | null>(null);
   /** senderId of the one peer we accept 1v1 messages from (host<->guest). */
   const onlinePeerIdRef = useRef<string | null>(null);
+  /** Guest: host id from the invite link's #h= pin, if any. */
+  const hostPinRef = useRef<string | null>(null);
+  /** Bumped on every connect/leave so a late identity load is ignored. */
+  const connectGenRef = useRef(0);
   const syncRef = useRef<OnlineSyncState>(initialOnlineSync());
   const onlineRoleRef = useRef(onlineRole);
   onlineRoleRef.current = onlineRole;
@@ -184,182 +195,207 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
       setTransportStatus('connecting');
       depsRef.current.setMode('online');
 
+      // Only trust a pin that came with a link to this same room.
+      const urlRoom = new URLSearchParams(window.location.search).get('room');
+      hostPinRef.current =
+        role === 'guest' && urlRoom && normalizeRoomCode(urlRoom) === clean
+          ? readHostPinFromUrl()
+          : null;
+
       try {
         const u = new URL(window.location.href);
         u.searchParams.set('room', clean);
+        u.hash = hostPinRef.current ? `h=${hostPinRef.current}` : '';
         window.history.replaceState({}, '', u.toString());
       } catch {
         // ignore history error
       }
 
-      const client = new OnlineRoomClient(clean, {
-        onStatusChange: (status) => setTransportStatus(status),
-        onMessage: (payload: RoomWirePayload, senderId: string) => {
-          const d = depsRef.current;
-          // ---- Sender binding: one seated peer per room ----
-          if (role === 'host') {
-            if (payload.type === 'JOIN_REQ') {
-              if (onlinePeerIdRef.current === null) {
-                onlinePeerIdRef.current = senderId;
-              } else if (onlinePeerIdRef.current !== senderId) {
-                client.send({
-                  type: 'ROOM_FULL',
-                  targetId: senderId,
-                  reason: 'This room already has two players.',
-                });
-                return;
-              }
-            } else if (senderId !== onlinePeerIdRef.current) {
-              return;
-            }
-            if (
-              payload.type === 'ROOM_STATE' ||
-              payload.type === 'START_MATCH' ||
-              payload.type === 'ROOM_FULL'
-            ) {
-              return;
-            }
-          } else {
-            if (payload.type === 'ROOM_FULL') {
-              if (payload.targetId === client.senderId && !onlinePeerIdRef.current) {
-                setOnlineError(payload.reason);
-              }
-              return;
-            }
-            if (payload.type === 'ROOM_STATE') {
-              if (payload.guestId && payload.guestId !== client.senderId) return;
-              if (onlinePeerIdRef.current === null) {
-                onlinePeerIdRef.current = senderId;
-                setOnlineError(null);
-              }
-            }
-            if (senderId !== onlinePeerIdRef.current) return;
-            if (payload.type === 'JOIN_REQ' || payload.type === 'GUEST_PROFILE') return;
-          }
-
-          peerLastHeardRef.current = Date.now();
-          setPeerStale(false);
-          const m = d.matchRef.current;
-          const mySlot = slotFor(role);
-
-          switch (payload.type) {
-            case 'PING':
-              return;
-            case 'JOIN_REQ':
-            case 'GUEST_PROFILE': {
-              if (payload.type === 'JOIN_REQ') setPeerConnected(true);
-              if (payload.guestFlavor !== flavorsRef.current.p1) {
-                d.setP2Flavor(payload.guestFlavor);
-                flavorsRef.current = { ...flavorsRef.current, p2: payload.guestFlavor };
-              }
-              if (payload.type === 'JOIN_REQ') {
-                sendHostRoomState(Boolean(m), m ?? undefined);
-              } else if (!m) {
-                sendHostRoomState(false);
-              }
-              return;
-            }
-            case 'ROOM_STATE': {
-              setPeerConnected(true);
-              d.setVisibility(payload.visibility);
-              d.setP1Flavor(payload.p1Flavor);
-              d.setP2Flavor(payload.p2Flavor);
-              if (payload.started && payload.matchState && !m) {
-                d.startRoundUI(payload.matchState, 'guest');
-              }
-              return;
-            }
-            case 'START_MATCH': {
-              if (m?.matchId === payload.matchState.matchId) return;
-              beginNewMatch();
-              d.startRoundUI(payload.matchState, 'guest');
-              return;
-            }
-            case 'COMMIT': {
-              if (!m) return;
-              const res = recordPeerCommit(syncRef.current, m, mySlot, payload);
-              if (!res.accepted) return;
-              syncRef.current = res.state;
-              // Host's match-start message and our ready signal have clearly arrived.
-              client.clearSticky('start');
-              if (payload.round === m.roundNumber) {
-                setOpponentLocked(true);
-                client.clearSticky('nextReady');
-              }
-              void advanceRound();
-              return;
-            }
-            case 'REVEAL': {
-              if (!m) return;
-              syncRef.current = recordPeerReveal(syncRef.current, m, mySlot, payload);
-              void advanceRound();
-              return;
-            }
-            case 'NEXT_READY': {
-              if (!m || payload.matchId !== m.matchId) return;
-              syncRef.current = { ...syncRef.current, peerNextReadyRound: payload.round };
-              if (
-                activeRoundRef.current === roundKey(m) &&
-                m.roundNumber > payload.round
-              ) {
-                // We already moved on (e.g. rejoined into the next round), so
-                // the peer is waiting on a ready signal we never sent.
-                client.send({
-                  type: 'NEXT_READY',
-                  matchId: m.matchId,
-                  round: payload.round,
-                  role: mySlot,
-                });
-                return;
-              }
-              if (
-                syncRef.current.myNextReadyRound === payload.round &&
-                activeRoundRef.current !== roundKey(m)
-              ) {
-                d.startRoundUI(m, role);
-              }
-              return;
-            }
-            case 'REMATCH_READY': {
-              syncRef.current = { ...syncRef.current, peerRematchReady: true };
-              if (payload.nextMatchState && role === 'guest') {
-                if (m?.matchId === payload.nextMatchState.matchId) return;
-                beginNewMatch();
-                d.startRoundUI(payload.nextMatchState, 'guest');
-              } else if (role === 'host' && syncRef.current.myRematchReady && m) {
-                const nextM = createMatchState({
-                  mode: 'online',
-                  visibility: m.visibility,
-                  p1Flavor: m.p1Flavor,
-                  p2Flavor: m.p2Flavor,
-                  p1Name: 'Host',
-                  p2Name: 'Guest',
-                });
-                beginNewMatch();
-                client.sendSticky('start', {
-                  type: 'REMATCH_READY',
-                  role: 'p1',
-                  nextMatchState: nextM,
-                });
-                d.startRoundUI(nextM, 'host');
-              }
-              return;
-            }
-            case 'LEAVE': {
-              setPeerConnected(false);
-              if (role === 'host' && !m) {
-                // Free the seat so someone else can join the lobby.
-                onlinePeerIdRef.current = null;
-              }
-              return;
-            }
-            default:
-              return;
-          }
+      const gen = ++connectGenRef.current;
+      void loadIdentity().then(
+        (identity) => {
+          if (gen === connectGenRef.current) startClient(identity);
         },
-      });
+        () => {
+          if (gen !== connectGenRef.current) return;
+          setOnlineError(NEEDS_SECURE_CONTEXT_MESSAGE);
+          setTransportStatus('error');
+        },
+      );
 
-      roomClientRef.current = client;
+      function startClient(identity: Identity) {
+        if (role === 'host') writeHostPinToUrl(identity.senderId);
+        const client = new OnlineRoomClient(clean, identity, {
+          onStatusChange: (status) => setTransportStatus(status),
+          onMessage: (payload: RoomWirePayload, senderId: string) => {
+            const d = depsRef.current;
+            // ---- Sender binding: one seated peer per room ----
+            if (role === 'host') {
+              if (payload.type === 'JOIN_REQ') {
+                if (onlinePeerIdRef.current === null) {
+                  onlinePeerIdRef.current = senderId;
+                } else if (onlinePeerIdRef.current !== senderId) {
+                  client.send({
+                    type: 'ROOM_FULL',
+                    targetId: senderId,
+                    reason: 'This room already has two players.',
+                  });
+                  return;
+                }
+              } else if (senderId !== onlinePeerIdRef.current) {
+                return;
+              }
+              if (
+                payload.type === 'ROOM_STATE' ||
+                payload.type === 'START_MATCH' ||
+                payload.type === 'ROOM_FULL'
+              ) {
+                return;
+              }
+            } else {
+              const pin = hostPinRef.current;
+              if (pin && senderId !== pin) return; // not the host our link names
+              if (payload.type === 'ROOM_FULL') {
+                if (payload.targetId === client.senderId && !onlinePeerIdRef.current) {
+                  setOnlineError(payload.reason);
+                }
+                return;
+              }
+              if (payload.type === 'ROOM_STATE') {
+                if (payload.guestId && payload.guestId !== client.senderId) return;
+                if (onlinePeerIdRef.current === null) {
+                  onlinePeerIdRef.current = senderId;
+                  setOnlineError(null);
+                }
+              }
+              if (senderId !== onlinePeerIdRef.current) return;
+              if (payload.type === 'JOIN_REQ' || payload.type === 'GUEST_PROFILE') return;
+            }
+
+            peerLastHeardRef.current = Date.now();
+            setPeerStale(false);
+            const m = d.matchRef.current;
+            const mySlot = slotFor(role);
+
+            switch (payload.type) {
+              case 'PING':
+                return;
+              case 'JOIN_REQ':
+              case 'GUEST_PROFILE': {
+                if (payload.type === 'JOIN_REQ') setPeerConnected(true);
+                if (payload.guestFlavor !== flavorsRef.current.p1) {
+                  d.setP2Flavor(payload.guestFlavor);
+                  flavorsRef.current = { ...flavorsRef.current, p2: payload.guestFlavor };
+                }
+                if (payload.type === 'JOIN_REQ') {
+                  sendHostRoomState(Boolean(m), m ?? undefined);
+                } else if (!m) {
+                  sendHostRoomState(false);
+                }
+                return;
+              }
+              case 'ROOM_STATE': {
+                setPeerConnected(true);
+                d.setVisibility(payload.visibility);
+                d.setP1Flavor(payload.p1Flavor);
+                d.setP2Flavor(payload.p2Flavor);
+                if (payload.started && payload.matchState && !m) {
+                  d.startRoundUI(payload.matchState, 'guest');
+                }
+                return;
+              }
+              case 'START_MATCH': {
+                if (m?.matchId === payload.matchState.matchId) return;
+                beginNewMatch();
+                d.startRoundUI(payload.matchState, 'guest');
+                return;
+              }
+              case 'COMMIT': {
+                if (!m) return;
+                const res = recordPeerCommit(syncRef.current, m, mySlot, payload);
+                if (!res.accepted) return;
+                syncRef.current = res.state;
+                // Host's match-start message and our ready signal have clearly arrived.
+                client.clearSticky('start');
+                if (payload.round === m.roundNumber) {
+                  setOpponentLocked(true);
+                  client.clearSticky('nextReady');
+                }
+                void advanceRound();
+                return;
+              }
+              case 'REVEAL': {
+                if (!m) return;
+                syncRef.current = recordPeerReveal(syncRef.current, m, mySlot, payload);
+                void advanceRound();
+                return;
+              }
+              case 'NEXT_READY': {
+                if (!m || payload.matchId !== m.matchId) return;
+                syncRef.current = { ...syncRef.current, peerNextReadyRound: payload.round };
+                if (
+                  activeRoundRef.current === roundKey(m) &&
+                  m.roundNumber > payload.round
+                ) {
+                  // We already moved on (e.g. rejoined into the next round), so
+                  // the peer is waiting on a ready signal we never sent.
+                  client.send({
+                    type: 'NEXT_READY',
+                    matchId: m.matchId,
+                    round: payload.round,
+                    role: mySlot,
+                  });
+                  return;
+                }
+                if (
+                  syncRef.current.myNextReadyRound === payload.round &&
+                  activeRoundRef.current !== roundKey(m)
+                ) {
+                  d.startRoundUI(m, role);
+                }
+                return;
+              }
+              case 'REMATCH_READY': {
+                syncRef.current = { ...syncRef.current, peerRematchReady: true };
+                if (payload.nextMatchState && role === 'guest') {
+                  if (m?.matchId === payload.nextMatchState.matchId) return;
+                  beginNewMatch();
+                  d.startRoundUI(payload.nextMatchState, 'guest');
+                } else if (role === 'host' && syncRef.current.myRematchReady && m) {
+                  const nextM = createMatchState({
+                    mode: 'online',
+                    visibility: m.visibility,
+                    p1Flavor: m.p1Flavor,
+                    p2Flavor: m.p2Flavor,
+                    p1Name: 'Host',
+                    p2Name: 'Guest',
+                  });
+                  beginNewMatch();
+                  client.sendSticky('start', {
+                    type: 'REMATCH_READY',
+                    role: 'p1',
+                    nextMatchState: nextM,
+                  });
+                  d.startRoundUI(nextM, 'host');
+                }
+                return;
+              }
+              case 'LEAVE': {
+                setPeerConnected(false);
+                if (role === 'host' && !m) {
+                  // Free the seat so someone else can join the lobby.
+                  onlinePeerIdRef.current = null;
+                }
+                return;
+              }
+              default:
+                return;
+            }
+          },
+        });
+
+        roomClientRef.current = client;
+      }
     },
     [advanceRound, beginNewMatch, sendHostRoomState],
   );
@@ -398,11 +434,13 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
 
   /** Leave quietly (no UI reset) — used when switching to Party mode. */
   const destroyOnlineClient = useCallback(() => {
+    connectGenRef.current++;
     roomClientRef.current?.destroy();
     roomClientRef.current = null;
   }, []);
 
   const handleLeaveRoom = useCallback(() => {
+    connectGenRef.current++;
     const role = onlineRoleRef.current;
     if (roomClientRef.current && role) {
       roomClientRef.current.send({ type: 'LEAVE', role: slotFor(role) });

@@ -37,7 +37,14 @@ import {
   takeResolvablePours,
   type PartyRoundSync,
 } from '../engine/partySync';
-import { PartyRoomClient } from '../engine/partyNetwork';
+import { PartyRoomClient, readPartyInviteFromUrl } from '../engine/partyNetwork';
+import {
+  NEEDS_SECURE_CONTEXT_MESSAGE,
+  loadIdentity,
+  readHostPinFromUrl,
+  writeHostPinToUrl,
+  type Identity,
+} from '../engine/envelopeCrypto';
 import { normalizeRoomCode } from '../engine/network';
 import { soundEngine } from '../engine/audio';
 import type { StageViewMode } from '../components/TableCanvas';
@@ -111,6 +118,8 @@ export function usePartyRoom(deps: PartyRoomDeps) {
   const partyClientRef = useRef<PartyRoomClient | null>(null);
   /** Guests: senderId of the host they accept instructions from. */
   const partyHostIdRef = useRef<string | null>(null);
+  /** Bumped on every connect/leave so a late identity load is ignored. */
+  const partyConnectGenRef = useRef(0);
   /** Host: players removed from the lobby, who may not rejoin automatically. */
   const partyKickedIdsRef = useRef<Set<string>>(new Set());
   const partyRoleRef = useRef(partyRole);
@@ -381,6 +390,11 @@ export function usePartyRoom(deps: PartyRoomDeps) {
       setPartySettings(initialSettings);
       partySettingsRef.current = initialSettings;
 
+      // Only trust a pin that came with a link to this same room.
+      const invite = readPartyInviteFromUrl();
+      const hostPin =
+        role === 'guest' && invite?.code === clean ? readHostPinFromUrl() : null;
+
       try {
         const u = new URL(window.location.href);
         u.searchParams.delete('room');
@@ -388,324 +402,341 @@ export function usePartyRoom(deps: PartyRoomDeps) {
         u.searchParams.delete('race');
         u.searchParams.delete('elim');
         u.searchParams.set(format === 'elimination' ? 'elim' : 'race', clean);
+        u.hash = hostPin ? `h=${hostPin}` : '';
         window.history.replaceState({}, '', u.toString());
       } catch {
         // ignore
       }
 
-      const client = new PartyRoomClient(clean, {
-        onStatusChange: (status) => {
-          setPartyTransportStatus(status);
+      const gen = ++partyConnectGenRef.current;
+      void loadIdentity().then(
+        (identity) => {
+          if (gen === partyConnectGenRef.current) startClient(identity);
         },
-        onMessage: (payload: PartyWirePayload, senderId: string, ts: number) => {
-          // ---- Sender binding ----
-          if (role === 'host') {
-            // Players may only speak for themselves.
-            if ('playerId' in payload && payload.playerId !== senderId) return;
-            if (
-              payload.type !== 'PARTY_JOIN_REQ' &&
-              !partyPlayersRef.current.some((p) => p.id === senderId && !p.isBot)
-            ) {
-              return;
-            }
-          } else {
-            if (partyHostIdRef.current === null && payload.type === 'PARTY_ROSTER') {
-              const claimsHost = payload.players.some(
-                (p) => p.isHost && p.id === senderId,
-              );
-              if (!claimsHost) return;
-              partyHostIdRef.current = senderId;
-            }
-            // Guests only take instructions from the seated host.
-            if (senderId !== partyHostIdRef.current) return;
-            hostLastHeardRef.current = Date.now();
-            setPartyHostStale(false);
-            // ts is the host's clock at first send; re-sent copies are older,
-            // so the max over messages is the least-delayed estimate.
-            const est = ts - Date.now();
-            if (hostClockOffsetRef.current === null || est > hostClockOffsetRef.current) {
-              hostClockOffsetRef.current = est;
-            }
-            if (payload.type === 'PARTY_PING') return;
-          }
+        () => {
+          if (gen !== partyConnectGenRef.current) return;
+          setPartyError(NEEDS_SECURE_CONTEXT_MESSAGE);
+          setPartyTransportStatus('error');
+        },
+      );
 
-          if (payload.type === 'PARTY_JOIN_REQ' && role === 'host') {
-            const current = partyPlayersRef.current;
-            const existing = current.find((p) => p.id === payload.playerId);
-            if (existing) {
-              broadcastPartyRoster(current);
-              return;
+      function startClient(identity: Identity) {
+        if (role === 'host') writeHostPinToUrl(identity.senderId);
+        const client = new PartyRoomClient(clean, identity, {
+          onStatusChange: (status) => {
+            setPartyTransportStatus(status);
+          },
+          onMessage: (payload: PartyWirePayload, senderId: string, ts: number) => {
+            // ---- Sender binding ----
+            if (role === 'host') {
+              // Players may only speak for themselves.
+              if ('playerId' in payload && payload.playerId !== senderId) return;
+              if (
+                payload.type !== 'PARTY_JOIN_REQ' &&
+                !partyPlayersRef.current.some((p) => p.id === senderId && !p.isBot)
+              ) {
+                return;
+              }
+            } else {
+              if (hostPin && senderId !== hostPin) return; // not the host our link names
+              if (partyHostIdRef.current === null && payload.type === 'PARTY_ROSTER') {
+                const claimsHost = payload.players.some(
+                  (p) => p.isHost && p.id === senderId,
+                );
+                if (!claimsHost) return;
+                partyHostIdRef.current = senderId;
+              }
+              // Guests only take instructions from the seated host.
+              if (senderId !== partyHostIdRef.current) return;
+              hostLastHeardRef.current = Date.now();
+              setPartyHostStale(false);
+              // ts is the host's clock at first send; re-sent copies are older,
+              // so the max over messages is the least-delayed estimate.
+              const est = ts - Date.now();
+              if (hostClockOffsetRef.current === null || est > hostClockOffsetRef.current) {
+                hostClockOffsetRef.current = est;
+              }
+              if (payload.type === 'PARTY_PING') return;
             }
-            if (partyKickedIdsRef.current.has(payload.playerId)) {
-              client.send({
-                type: 'PARTY_ROOM_FULL',
-                targetPlayerId: payload.playerId,
-                reason: 'The host removed you from this room.',
-              });
-              return;
-            }
-            if (partyMatchRef.current) {
-              client.send({
-                type: 'PARTY_ROOM_FULL',
-                targetPlayerId: payload.playerId,
-                reason: 'This match has already started.',
-              });
-              return;
-            }
-            const maxSeats = getFormatPlayerLimits(
-              partySettingsRef.current.format,
-            ).max;
-            if (current.length >= maxSeats) {
-              client.send({
-                type: 'PARTY_ROOM_FULL',
-                targetPlayerId: payload.playerId,
-                reason: `Room is full (${maxSeats}/${maxSeats} players).`,
-              });
-              return;
-            }
-            const assignedFlavor = pickUnusedPartyFlavor(
-              payload.flavor,
-              current,
-            );
-            const cleanName =
-              payload.name.trim().slice(0, 16) || `Player ${current.length + 1}`;
-            const nextList: PartyPlayer[] = [
-              ...current,
-              {
-                id: payload.playerId,
-                name: cleanName,
-                flavor: assignedFlavor,
-                isHost: false,
-                isBot: false,
-                connected: true,
-              },
-            ];
-            setPartyPlayers(nextList);
-            partyPlayersRef.current = nextList;
-            broadcastPartyRoster(nextList);
-          } else if (payload.type === 'PARTY_ROSTER' && role === 'guest') {
-            setPartyPlayers(payload.players);
-            partyPlayersRef.current = payload.players;
-            setPartySettings(payload.settings);
-            partySettingsRef.current = payload.settings;
-            depsRef.current.setMode(payload.settings.format);
-            depsRef.current.setVisibility(payload.settings.visibility);
-            const me = payload.players.find((p) => p.id === client.senderId);
-            if (me) {
-              setPartyMyFlavor(me.flavor);
-              partyMyFlavorRef.current = me.flavor;
-            }
-            // Adopt the host's match if we have none, or if we fell behind
-            // (e.g. missed a round result) — this doubles as a resync.
-            const cur = partyMatchRef.current;
-            const hostState = payload.matchState;
-            if (
-              payload.started &&
-              hostState &&
-              (!cur ||
-                (cur.matchId === hostState.matchId &&
-                  cur.roundNumber < hostState.roundNumber))
-            ) {
-              startPartyRoundUI(hostState, client.senderId);
-            }
-          } else if (payload.type === 'PARTY_ROOM_FULL' && role === 'guest') {
-            if (payload.targetPlayerId === client.senderId) {
-              setPartyError(payload.reason);
-            }
-          } else if (payload.type === 'PARTY_UPDATE_PROFILE' && role === 'host') {
-            const current = partyPlayersRef.current;
-            const others = current.filter((p) => p.id !== payload.playerId);
-            const assignedFlavor = pickUnusedPartyFlavor(
-              payload.flavor,
-              others,
-            );
-            const nextList = current.map((p) =>
-              p.id === payload.playerId
-                ? {
-                    ...p,
-                    name: payload.name.trim().slice(0, 16) || p.name,
-                    flavor: assignedFlavor,
-                  }
-                : p,
-            );
-            setPartyPlayers(nextList);
-            partyPlayersRef.current = nextList;
-            broadcastPartyRoster(nextList);
-          } else if (payload.type === 'PARTY_LEAVE' && role === 'host') {
-            if (!partyMatchRef.current) {
-              const nextList = partyPlayersRef.current.filter(
-                (p) => p.id !== payload.playerId,
+
+            if (payload.type === 'PARTY_JOIN_REQ' && role === 'host') {
+              const current = partyPlayersRef.current;
+              const existing = current.find((p) => p.id === payload.playerId);
+              if (existing) {
+                broadcastPartyRoster(current);
+                return;
+              }
+              if (partyKickedIdsRef.current.has(payload.playerId)) {
+                client.send({
+                  type: 'PARTY_ROOM_FULL',
+                  targetPlayerId: payload.playerId,
+                  reason: 'The host removed you from this room.',
+                });
+                return;
+              }
+              if (partyMatchRef.current) {
+                client.send({
+                  type: 'PARTY_ROOM_FULL',
+                  targetPlayerId: payload.playerId,
+                  reason: 'This match has already started.',
+                });
+                return;
+              }
+              const maxSeats = getFormatPlayerLimits(
+                partySettingsRef.current.format,
+              ).max;
+              if (current.length >= maxSeats) {
+                client.send({
+                  type: 'PARTY_ROOM_FULL',
+                  targetPlayerId: payload.playerId,
+                  reason: `Room is full (${maxSeats}/${maxSeats} players).`,
+                });
+                return;
+              }
+              const assignedFlavor = pickUnusedPartyFlavor(
+                payload.flavor,
+                current,
+              );
+              const cleanName =
+                payload.name.trim().slice(0, 16) || `Player ${current.length + 1}`;
+              const nextList: PartyPlayer[] = [
+                ...current,
+                {
+                  id: payload.playerId,
+                  name: cleanName,
+                  flavor: assignedFlavor,
+                  isHost: false,
+                  isBot: false,
+                  connected: true,
+                },
+              ];
+              setPartyPlayers(nextList);
+              partyPlayersRef.current = nextList;
+              broadcastPartyRoster(nextList);
+            } else if (payload.type === 'PARTY_ROSTER' && role === 'guest') {
+              setPartyPlayers(payload.players);
+              partyPlayersRef.current = payload.players;
+              setPartySettings(payload.settings);
+              partySettingsRef.current = payload.settings;
+              depsRef.current.setMode(payload.settings.format);
+              depsRef.current.setVisibility(payload.settings.visibility);
+              const me = payload.players.find((p) => p.id === client.senderId);
+              if (me) {
+                setPartyMyFlavor(me.flavor);
+                partyMyFlavorRef.current = me.flavor;
+              }
+              // Adopt the host's match if we have none, or if we fell behind
+              // (e.g. missed a round result) — this doubles as a resync.
+              const cur = partyMatchRef.current;
+              const hostState = payload.matchState;
+              if (
+                payload.started &&
+                hostState &&
+                (!cur ||
+                  (cur.matchId === hostState.matchId &&
+                    cur.roundNumber < hostState.roundNumber))
+              ) {
+                startPartyRoundUI(hostState, client.senderId);
+              }
+            } else if (payload.type === 'PARTY_ROOM_FULL' && role === 'guest') {
+              if (payload.targetPlayerId === client.senderId) {
+                setPartyError(payload.reason);
+              }
+            } else if (payload.type === 'PARTY_UPDATE_PROFILE' && role === 'host') {
+              const current = partyPlayersRef.current;
+              const others = current.filter((p) => p.id !== payload.playerId);
+              const assignedFlavor = pickUnusedPartyFlavor(
+                payload.flavor,
+                others,
+              );
+              const nextList = current.map((p) =>
+                p.id === payload.playerId
+                  ? {
+                      ...p,
+                      name: payload.name.trim().slice(0, 16) || p.name,
+                      flavor: assignedFlavor,
+                    }
+                  : p,
               );
               setPartyPlayers(nextList);
               partyPlayersRef.current = nextList;
               broadcastPartyRoster(nextList);
-            }
-          } else if (payload.type === 'PARTY_START_MATCH' && role === 'guest') {
-            if (partyMatchRef.current?.matchId === payload.matchState.matchId) return;
-            startPartyRoundUI(
-              payload.matchState,
-              client.senderId,
-              payload.roundStartedAt,
-            );
-          } else if (payload.type === 'PARTY_COMMIT' && role === 'host') {
-            const pm = partyMatchRef.current;
-            if (!pm || payload.matchId !== pm.matchId || payload.round !== pm.roundNumber) {
-              return;
-            }
-            const recorded = recordPartyCommit(
-              partyRoundSyncRef.current,
-              pm,
-              payload.playerId,
-              payload.hash,
-            );
-            if (!recorded.accepted) return;
-            partyRoundSyncRef.current = recorded.state;
-            if (partyPlayersRef.current.some((p) => p.id === payload.playerId && !p.connected)) {
-              const nextList = partyPlayersRef.current.map((p) =>
-                p.id === payload.playerId ? { ...p, connected: true } : p,
+            } else if (payload.type === 'PARTY_LEAVE' && role === 'host') {
+              if (!partyMatchRef.current) {
+                const nextList = partyPlayersRef.current.filter(
+                  (p) => p.id !== payload.playerId,
+                );
+                setPartyPlayers(nextList);
+                partyPlayersRef.current = nextList;
+                broadcastPartyRoster(nextList);
+              }
+            } else if (payload.type === 'PARTY_START_MATCH' && role === 'guest') {
+              if (partyMatchRef.current?.matchId === payload.matchState.matchId) return;
+              startPartyRoundUI(
+                payload.matchState,
+                client.senderId,
+                payload.roundStartedAt,
               );
-              setPartyPlayers(nextList);
-              partyPlayersRef.current = nextList;
-              broadcastPartyRoster(nextList);
-            }
-            const locked = computeLockedIds(recorded.state, pm);
-            setPartyLockedIds(locked);
-            client.send({
-              type: 'PARTY_LOCK_STATUS',
-              matchId: pm.matchId,
-              round: pm.roundNumber,
-              lockedIds: locked,
-            });
-            hostRequestPartyReveal(false);
-          } else if (payload.type === 'PARTY_LOCK_STATUS' && role === 'guest') {
-            const pm = partyMatchRef.current;
-            if (!pm || payload.matchId !== pm.matchId || payload.round !== pm.roundNumber) {
-              return;
-            }
-            setPartyLockedIds(payload.lockedIds);
-            if (payload.lockedIds.includes(client.senderId)) client.clearSticky('commit');
-          } else if (payload.type === 'PARTY_REQUEST_REVEAL' && role === 'guest') {
-            const pm = partyMatchRef.current;
-            if (!pm || payload.matchId !== pm.matchId || payload.round !== pm.roundNumber) {
-              return;
-            }
-            const myCommit = partyRoundSyncRef.current.myCommit;
-            client.clearSticky('commit');
-            if (myCommit && myCommit.round === pm.roundNumber) {
-              client.sendSticky('reveal', {
-                type: 'PARTY_REVEAL_SUBMIT',
+            } else if (payload.type === 'PARTY_COMMIT' && role === 'host') {
+              const pm = partyMatchRef.current;
+              if (!pm || payload.matchId !== pm.matchId || payload.round !== pm.roundNumber) {
+                return;
+              }
+              const recorded = recordPartyCommit(
+                partyRoundSyncRef.current,
+                pm,
+                payload.playerId,
+                payload.hash,
+              );
+              if (!recorded.accepted) return;
+              partyRoundSyncRef.current = recorded.state;
+              if (partyPlayersRef.current.some((p) => p.id === payload.playerId && !p.connected)) {
+                const nextList = partyPlayersRef.current.map((p) =>
+                  p.id === payload.playerId ? { ...p, connected: true } : p,
+                );
+                setPartyPlayers(nextList);
+                partyPlayersRef.current = nextList;
+                broadcastPartyRoster(nextList);
+              }
+              const locked = computeLockedIds(recorded.state, pm);
+              setPartyLockedIds(locked);
+              client.send({
+                type: 'PARTY_LOCK_STATUS',
                 matchId: pm.matchId,
                 round: pm.roundNumber,
-                playerId: client.senderId,
-                pourUnits: myCommit.pourUnits,
-                salt: myCommit.salt,
+                lockedIds: locked,
               });
-            }
-          } else if (payload.type === 'PARTY_REVEAL_SUBMIT' && role === 'host') {
-            const pm = partyMatchRef.current;
-            if (!pm || payload.matchId !== pm.matchId || payload.round !== pm.roundNumber) {
-              return;
-            }
-            const expectedHash =
-              partyRoundSyncRef.current.commitsByPlayer[payload.playerId];
-            if (!expectedHash) return;
-            void verifyReveal({
-              roomCode: client.roomCode,
-              matchId: pm.matchId,
-              round: pm.roundNumber,
-              role: payload.playerId,
-              pourUnits: payload.pourUnits,
-              salt: payload.salt,
-              expectedHash,
-              maxAllowedUnits: getPartyMaxPourTenths(pm, payload.playerId),
-            }).then((ok) => {
-              if (!ok || partyMatchRef.current !== pm) return;
-              partyRoundSyncRef.current = recordVerifiedReveal(
-                partyRoundSyncRef.current,
-                payload.playerId,
-                payload.pourUnits,
-              );
-              hostTryResolvePartyRound();
-            });
-          } else if (payload.type === 'PARTY_ROUND_RESOLVED' && role === 'guest') {
-            const pm = partyMatchRef.current;
-            if (!pm || payload.matchId !== pm.matchId || payload.round !== pm.roundNumber) {
-              return;
-            }
-            client.clearSticky('commit');
-            client.clearSticky('reveal');
-            setPartyMatch(payload.nextState);
-            partyMatchRef.current = payload.nextState;
-            setPartyRevealRecord(payload.record);
-            setPartyRevealSettled(false);
-            setPartyViewMode('revealing');
-            setPartyRoundDeadline(null);
-            setPartyTimeLeft(null);
-            soundEngine.playDividerLift();
-            if (payload.record.isCloseCall) {
-              setTimeout(() => soundEngine.playCloseCallSlide(), 520);
-            }
-          } else if (payload.type === 'PARTY_RUN_FINAL' && role === 'guest') {
-            const pm = partyMatchRef.current;
-            if (!pm || payload.matchId !== pm.matchId || !pm.pendingFinalShowdown) return;
-            setPartyMatch(payload.nextState);
-            partyMatchRef.current = payload.nextState;
-            setPartyRevealRecord(payload.record);
-            setPartyRevealSettled(false);
-            setPartyViewMode('revealing');
-            setPartyRoundDeadline(null);
-            setPartyTimeLeft(null);
-            soundEngine.playDividerLift();
-            if (payload.record.isCloseCall) {
-              setTimeout(() => soundEngine.playCloseCallSlide(), 550);
-            }
-          } else if (payload.type === 'PARTY_NEXT_ROUND' && role === 'guest') {
-            const pm = partyMatchRef.current;
-            if (!pm || payload.matchId !== pm.matchId) return;
-            if (partyActiveRoundRef.current === `${pm.matchId}:${payload.roundNumber}`) {
-              return; // already playing this round
-            }
-            if (payload.roundNumber !== pm.roundNumber) {
-              // We missed a result — ask the host for the current state.
-              client.send({
-                type: 'PARTY_JOIN_REQ',
-                playerId: client.senderId,
-                name: partyMyNameRef.current.trim() || 'Guest',
-                flavor: partyMyFlavorRef.current,
+              hostRequestPartyReveal(false);
+            } else if (payload.type === 'PARTY_LOCK_STATUS' && role === 'guest') {
+              const pm = partyMatchRef.current;
+              if (!pm || payload.matchId !== pm.matchId || payload.round !== pm.roundNumber) {
+                return;
+              }
+              setPartyLockedIds(payload.lockedIds);
+              if (payload.lockedIds.includes(client.senderId)) client.clearSticky('commit');
+            } else if (payload.type === 'PARTY_REQUEST_REVEAL' && role === 'guest') {
+              const pm = partyMatchRef.current;
+              if (!pm || payload.matchId !== pm.matchId || payload.round !== pm.roundNumber) {
+                return;
+              }
+              const myCommit = partyRoundSyncRef.current.myCommit;
+              client.clearSticky('commit');
+              if (myCommit && myCommit.round === pm.roundNumber) {
+                client.sendSticky('reveal', {
+                  type: 'PARTY_REVEAL_SUBMIT',
+                  matchId: pm.matchId,
+                  round: pm.roundNumber,
+                  playerId: client.senderId,
+                  pourUnits: myCommit.pourUnits,
+                  salt: myCommit.salt,
+                });
+              }
+            } else if (payload.type === 'PARTY_REVEAL_SUBMIT' && role === 'host') {
+              const pm = partyMatchRef.current;
+              if (!pm || payload.matchId !== pm.matchId || payload.round !== pm.roundNumber) {
+                return;
+              }
+              const expectedHash =
+                partyRoundSyncRef.current.commitsByPlayer[payload.playerId];
+              if (!expectedHash) return;
+              void verifyReveal({
+                roomCode: client.roomCode,
+                matchId: pm.matchId,
+                round: pm.roundNumber,
+                role: payload.playerId,
+                pourUnits: payload.pourUnits,
+                salt: payload.salt,
+                expectedHash,
+                maxAllowedUnits: getPartyMaxPourTenths(pm, payload.playerId),
+              }).then((ok) => {
+                if (!ok || partyMatchRef.current !== pm) return;
+                partyRoundSyncRef.current = recordVerifiedReveal(
+                  partyRoundSyncRef.current,
+                  payload.playerId,
+                  payload.pourUnits,
+                );
+                hostTryResolvePartyRound();
               });
-              return;
+            } else if (payload.type === 'PARTY_ROUND_RESOLVED' && role === 'guest') {
+              const pm = partyMatchRef.current;
+              if (!pm || payload.matchId !== pm.matchId || payload.round !== pm.roundNumber) {
+                return;
+              }
+              client.clearSticky('commit');
+              client.clearSticky('reveal');
+              setPartyMatch(payload.nextState);
+              partyMatchRef.current = payload.nextState;
+              setPartyRevealRecord(payload.record);
+              setPartyRevealSettled(false);
+              setPartyViewMode('revealing');
+              setPartyRoundDeadline(null);
+              setPartyTimeLeft(null);
+              soundEngine.playDividerLift();
+              if (payload.record.isCloseCall) {
+                setTimeout(() => soundEngine.playCloseCallSlide(), 520);
+              }
+            } else if (payload.type === 'PARTY_RUN_FINAL' && role === 'guest') {
+              const pm = partyMatchRef.current;
+              if (!pm || payload.matchId !== pm.matchId || !pm.pendingFinalShowdown) return;
+              setPartyMatch(payload.nextState);
+              partyMatchRef.current = payload.nextState;
+              setPartyRevealRecord(payload.record);
+              setPartyRevealSettled(false);
+              setPartyViewMode('revealing');
+              setPartyRoundDeadline(null);
+              setPartyTimeLeft(null);
+              soundEngine.playDividerLift();
+              if (payload.record.isCloseCall) {
+                setTimeout(() => soundEngine.playCloseCallSlide(), 550);
+              }
+            } else if (payload.type === 'PARTY_NEXT_ROUND' && role === 'guest') {
+              const pm = partyMatchRef.current;
+              if (!pm || payload.matchId !== pm.matchId) return;
+              if (partyActiveRoundRef.current === `${pm.matchId}:${payload.roundNumber}`) {
+                return; // already playing this round
+              }
+              if (payload.roundNumber !== pm.roundNumber) {
+                // We missed a result — ask the host for the current state.
+                client.send({
+                  type: 'PARTY_JOIN_REQ',
+                  playerId: client.senderId,
+                  name: partyMyNameRef.current.trim() || 'Guest',
+                  flavor: partyMyFlavorRef.current,
+                });
+                return;
+              }
+              startPartyRoundUI(pm, client.senderId, payload.roundStartedAt);
             }
-            startPartyRoundUI(pm, client.senderId, payload.roundStartedAt);
-          }
-        },
-      });
-
-      partyClientRef.current = client;
-      setPartyMyId(client.senderId);
-      partyMyIdRef.current = client.senderId;
-
-      if (role === 'host') {
-        const hostName =
-          partyMyNameRef.current === 'Player'
-            ? 'Host'
-            : partyMyNameRef.current.trim() || 'Host';
-        setPartyMyName(hostName);
-        partyMyNameRef.current = hostName;
-        const initialRoster: PartyPlayer[] = [
-          {
-            id: client.senderId,
-            name: hostName,
-            flavor: partyMyFlavorRef.current,
-            isHost: true,
-            isBot: false,
-            connected: true,
           },
-        ];
-        setPartyPlayers(initialRoster);
-        partyPlayersRef.current = initialRoster;
-      } else {
-        setPartyPlayers([]);
-        partyPlayersRef.current = [];
+        });
+
+        partyClientRef.current = client;
+        setPartyMyId(client.senderId);
+        partyMyIdRef.current = client.senderId;
+
+        if (role === 'host') {
+          const hostName =
+            partyMyNameRef.current === 'Player'
+              ? 'Host'
+              : partyMyNameRef.current.trim() || 'Host';
+          setPartyMyName(hostName);
+          partyMyNameRef.current = hostName;
+          const initialRoster: PartyPlayer[] = [
+            {
+              id: client.senderId,
+              name: hostName,
+              flavor: partyMyFlavorRef.current,
+              isHost: true,
+              isBot: false,
+              connected: true,
+            },
+          ];
+          setPartyPlayers(initialRoster);
+          partyPlayersRef.current = initialRoster;
+        } else {
+          setPartyPlayers([]);
+          partyPlayersRef.current = [];
+        }
       }
     },
     [
@@ -751,6 +782,7 @@ export function usePartyRoom(deps: PartyRoomDeps) {
 
 
   const handleLeaveParty = () => {
+    partyConnectGenRef.current++;
     if (partyClientRef.current && partyMyIdRef.current) {
       partyClientRef.current.send({
         type: 'PARTY_LEAVE',
