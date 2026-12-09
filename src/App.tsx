@@ -29,6 +29,7 @@ import {
   generateSalt,
   verifyReveal,
 } from './engine/commitReveal';
+import { decideCommit, isPeerRole } from './engine/commitLedger';
 import {
   OnlineRoomClient,
   generateRoomCode,
@@ -133,10 +134,18 @@ export function App() {
   const roomClientRef = useRef<OnlineRoomClient | null>(null);
   const onlineCommitRef = useRef<{
     myCommit?: { round: number; pourUnits: number; salt: string; hash: string };
-    peerCommit?: { round: number; role: PlayerSlot; hash: string };
-    peerReveal?: { round: number; role: PlayerSlot; pourUnits: number; salt: string };
+    peerCommit?: { matchId: string; round: number; role: PlayerSlot; hash: string };
+    peerReveal?: {
+      matchId: string;
+      round: number;
+      role: PlayerSlot;
+      pourUnits: number;
+      salt: string;
+    };
     revealedSentForRound: number;
     resolvedRound: number;
+    /** Round whose peer reveal is currently being verified (async). */
+    resolvingRound: number;
     myNextReadyRound: number;
     peerNextReadyRound: number;
     myRematchReady: boolean;
@@ -144,6 +153,7 @@ export function App() {
   }>({
     revealedSentForRound: -1,
     resolvedRound: -1,
+    resolvingRound: -1,
     myNextReadyRound: -1,
     peerNextReadyRound: -1,
     myRematchReady: false,
@@ -254,10 +264,19 @@ export function App() {
       setOpponentLocked(false);
       setWaitingNextOnline(false);
       localFirstPourRef.current = null;
-      onlineCommitRef.current.myCommit = undefined;
-      onlineCommitRef.current.peerCommit = undefined;
-      onlineCommitRef.current.peerReveal = undefined;
-      onlineCommitRef.current.revealedSentForRound = -1;
+      const oc = onlineCommitRef.current;
+      const isForNextRound = (entry?: { matchId: string; round: number }) =>
+        entry !== undefined &&
+        entry.matchId === nextMatch.matchId &&
+        entry.round === nextMatch.roundNumber;
+      oc.myCommit = undefined;
+      // A fast peer may already have committed to the round we are entering;
+      // keep that commit instead of discarding it.
+      if (!isForNextRound(oc.peerCommit)) oc.peerCommit = undefined;
+      if (!isForNextRound(oc.peerReveal)) oc.peerReveal = undefined;
+      oc.revealedSentForRound = -1;
+      oc.resolvingRound = -1;
+      if (oc.peerCommit) setOpponentLocked(true);
 
       const suddenDeath = isSuddenDeath(nextMatch);
       if (suddenDeath) {
@@ -394,12 +413,16 @@ export function App() {
     const mySlot: PlayerSlot = role === 'host' ? 'p1' : 'p2';
     const peerSlot: PlayerSlot = role === 'host' ? 'p2' : 'p1';
 
+    const peerCommitCurrent =
+      oc.peerCommit !== undefined &&
+      oc.peerCommit.matchId === m.matchId &&
+      oc.peerCommit.round === m.roundNumber;
+
     // Once both commits exist for this round, send our reveal!
     if (
       oc.myCommit &&
-      oc.peerCommit &&
+      peerCommitCurrent &&
       oc.myCommit.round === m.roundNumber &&
-      oc.peerCommit.round === m.roundNumber &&
       oc.revealedSentForRound !== m.roundNumber
     ) {
       oc.revealedSentForRound = m.roundNumber;
@@ -418,30 +441,43 @@ export function App() {
     if (
       oc.myCommit &&
       oc.peerCommit &&
+      peerCommitCurrent &&
       oc.peerReveal &&
+      oc.peerReveal.matchId === m.matchId &&
       oc.myCommit.round === m.roundNumber &&
       oc.peerReveal.round === m.roundNumber &&
-      oc.resolvedRound !== m.roundNumber
+      oc.resolvedRound !== m.roundNumber &&
+      oc.resolvingRound !== m.roundNumber
     ) {
+      // Claim this round before awaiting so concurrent calls can't double-resolve.
+      oc.resolvingRound = m.roundNumber;
+      const myCommit = oc.myCommit;
+      const peerReveal = oc.peerReveal;
       const ok = await verifyReveal({
         roomCode: client.roomCode,
         matchId: m.matchId,
         round: m.roundNumber,
         role: peerSlot,
-        pourUnits: oc.peerReveal.pourUnits,
-        salt: oc.peerReveal.salt,
+        pourUnits: peerReveal.pourUnits,
+        salt: peerReveal.salt,
         expectedHash: oc.peerCommit.hash,
         maxAllowedUnits: getMaxPourTenths(m, peerSlot),
       });
+      if (oc.resolvingRound !== m.roundNumber || matchRef.current !== m) {
+        // State moved on while verifying (new round/match) — discard.
+        return;
+      }
+      oc.resolvingRound = -1;
       if (!ok) {
-        // Hash mismatch or tampered pour — clamp safely
+        // Hash mismatch or tampered pour — drop it (Batch 5 surfaces this to the user)
+        oc.peerReveal = undefined;
         return;
       }
       oc.resolvedRound = m.roundNumber;
       const p1Pour =
-        mySlot === 'p1' ? oc.myCommit.pourUnits : oc.peerReveal.pourUnits;
+        mySlot === 'p1' ? myCommit.pourUnits : peerReveal.pourUnits;
       const p2Pour =
-        mySlot === 'p2' ? oc.myCommit.pourUnits : oc.peerReveal.pourUnits;
+        mySlot === 'p2' ? myCommit.pourUnits : peerReveal.pourUnits;
       triggerReveal(m, p1Pour, p2Pour);
     }
   }, [triggerReveal]);
@@ -525,11 +561,37 @@ export function App() {
           } else if (payload.type === 'COMMIT') {
             const m = matchRef.current;
             if (!m || payload.matchId !== m.matchId) return;
-            onlineCommitRef.current.peerCommit = {
-              round: payload.round,
-              role: payload.role,
-              hash: payload.hash,
-            };
+            const mySlot: PlayerSlot = role === 'host' ? 'p1' : 'p2';
+            if (!isPeerRole(mySlot, payload.role)) return;
+            // Only the current round (or the very next one, if the peer is
+            // ahead of us) is meaningful.
+            if (payload.round !== m.roundNumber && payload.round !== m.roundNumber + 1) {
+              return;
+            }
+            const oc = onlineCommitRef.current;
+            const existing =
+              oc.peerCommit &&
+              oc.peerCommit.matchId === payload.matchId &&
+              oc.peerCommit.round === payload.round
+                ? oc.peerCommit.hash
+                : undefined;
+            const decision = decideCommit({
+              existingHash: existing,
+              incomingHash: payload.hash,
+              revealsLocked:
+                payload.round === m.roundNumber &&
+                (oc.revealedSentForRound === payload.round ||
+                  oc.resolvedRound === payload.round),
+            });
+            if (decision === 'reject') return;
+            if (decision === 'accept') {
+              oc.peerCommit = {
+                matchId: payload.matchId,
+                round: payload.round,
+                role: payload.role,
+                hash: payload.hash,
+              };
+            }
             if (payload.round === m.roundNumber) {
               setOpponentLocked(true);
             }
@@ -537,7 +599,10 @@ export function App() {
           } else if (payload.type === 'REVEAL') {
             const m = matchRef.current;
             if (!m || payload.matchId !== m.matchId) return;
+            const mySlot: PlayerSlot = role === 'host' ? 'p1' : 'p2';
+            if (!isPeerRole(mySlot, payload.role)) return;
             onlineCommitRef.current.peerReveal = {
+              matchId: payload.matchId,
               round: payload.round,
               role: payload.role,
               pourUnits: payload.pourUnits,
@@ -943,6 +1008,12 @@ export function App() {
             }
             if (isPlayerEliminated(pm, payload.playerId)) return;
             const sync = partyRoundSyncRef.current;
+            const decision = decideCommit({
+              existingHash: sync.commitsByPlayer[payload.playerId],
+              incomingHash: payload.hash,
+              revealsLocked: sync.revealRequestedForRound === pm.roundNumber,
+            });
+            if (decision === 'reject') return;
             sync.commitsByPlayer[payload.playerId] = payload.hash;
             const alive = getAlivePartyPlayers(pm);
             const botIds = alive.filter((p) => p.isBot).map((p) => p.id);
