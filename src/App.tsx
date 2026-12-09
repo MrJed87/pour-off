@@ -1098,6 +1098,14 @@ export function App() {
               opponentLocked={opponentLocked}
               revealRecord={revealRecord}
               dripPulseCount={dripPulseCount}
+              canPour={
+                viewMode === 'pouring' &&
+                !displaySuddenDeath &&
+                bottleTenths > 0 &&
+                !isGlassFull
+              }
+              onPourStart={handlePourStart}
+              onPourEnd={handlePourEnd}
               onRevealSettled={handleRevealSettled}
             />
 

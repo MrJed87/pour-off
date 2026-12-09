@@ -36,6 +36,10 @@ export interface TableCanvasProps {
   revealRecord: RoundRecord | null;
   /** Triggered when a +DRIP pulse happens so surface splashes */
   dripPulseCount: number;
+  /** Whether holding directly on the glass can initiate pouring */
+  canPour?: boolean;
+  onPourStart?: () => void;
+  onPourEnd?: () => void;
   /** Callback when reveal choreography finishes crowning the winner */
   onRevealSettled?: () => void;
 }
@@ -63,6 +67,14 @@ export function TableCanvas(props: TableCanvasProps) {
 
   const leftSurfaceRef = useRef(new LiquidSurface(28));
   const rightSurfaceRef = useRef(new LiquidSurface(28));
+  const glassHitRectRef = useRef<{
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  } | null>(null);
+  const pointerIdRef = useRef<number | null>(null);
+  const hoveringGlassRef = useRef(false);
   const stateRef = useRef({
     tilt: 0, // 0..1 bottle tilt
     revealElapsed: 0,
@@ -626,7 +638,19 @@ export function TableCanvas(props: TableCanvasProps) {
         const glassX = W < 540 ? W * 0.42 : W * 0.44;
         const dividerX = W < 540 ? W * 0.76 : W * 0.68;
 
-        // Draw active player's glass
+        // Track interactive glass hit-box with generous 18px touch padding
+        if (p.viewMode === 'pouring' && !p.isSuddenDeath && p.canPour) {
+          glassHitRectRef.current = {
+            left: glassX - glassW / 2 - 18,
+            top: tableY - glassH - 18,
+            right: glassX + glassW / 2 + 18,
+            bottom: tableY + 18,
+          };
+        } else {
+          glassHitRectRef.current = null;
+        }
+
+        // Draw active player's glass (subtle luminous highlight when hovering/holding on glass)
         const glassGeom = drawStraightGlass(
           glassX,
           tableY,
@@ -635,7 +659,11 @@ export function TableCanvas(props: TableCanvasProps) {
           activeFill,
           activeFlavor,
           leftSurfaceRef.current,
-          false,
+          Boolean(
+            p.viewMode === 'pouring' &&
+              p.canPour &&
+              (hoveringGlassRef.current || pointerIdRef.current !== null),
+          ),
         );
 
         // Draw active player's bottle (positioned upper-left of glass, tilting smoothly over rim)
@@ -772,6 +800,7 @@ export function TableCanvas(props: TableCanvasProps) {
           W >= 420,
         );
       } else if (p.viewMode === 'revealing' && p.revealRecord) {
+        glassHitRectRef.current = null;
         const rec = p.revealRecord;
         const leftFlavor = FLAVORS[p.p1Flavor];
         const rightFlavor = FLAVORS[p.p2Flavor];
@@ -916,11 +945,75 @@ export function TableCanvas(props: TableCanvasProps) {
     };
   }, []);
 
+  const isPointInGlass = (clientX: number, clientY: number): boolean => {
+    const canvas = canvasRef.current;
+    const hit = glassHitRectRef.current;
+    if (!canvas || !hit) return false;
+    const rect = canvas.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    return x >= hit.left && x <= hit.right && y >= hit.top && y <= hit.bottom;
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!props.canPour || !isPointInGlass(e.clientX, e.clientY)) return;
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic events
+    }
+    pointerIdRef.current = e.pointerId;
+    e.currentTarget.style.cursor = 'grabbing';
+    props.onPourStart?.();
+  };
+
+  const handlePointerRelease = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (pointerIdRef.current === null) return;
+    try {
+      if (e.currentTarget.hasPointerCapture(pointerIdRef.current)) {
+        e.currentTarget.releasePointerCapture(pointerIdRef.current);
+      }
+    } catch {
+      // ignore
+    }
+    pointerIdRef.current = null;
+    e.currentTarget.style.cursor =
+      hoveringGlassRef.current && props.canPour ? 'pointer' : 'default';
+    props.onPourEnd?.();
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const over = isPointInGlass(e.clientX, e.clientY);
+    hoveringGlassRef.current = over;
+    if (pointerIdRef.current !== null) {
+      e.currentTarget.style.cursor = 'grabbing';
+    } else if (over && props.canPour) {
+      e.currentTarget.style.cursor = 'pointer';
+    } else {
+      e.currentTarget.style.cursor = 'default';
+    }
+  };
+
+  const handlePointerLeave = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    hoveringGlassRef.current = false;
+    if (pointerIdRef.current === null) {
+      e.currentTarget.style.cursor = 'default';
+    }
+  };
+
   return (
     <canvas
       ref={canvasRef}
       className="table-canvas"
       aria-label="Pour Off tabletop arena showing bottles, glasses, and divider"
+      onPointerDown={handlePointerDown}
+      onPointerUp={handlePointerRelease}
+      onPointerCancel={handlePointerRelease}
+      onLostPointerCapture={handlePointerRelease}
+      onPointerMove={handlePointerMove}
+      onPointerLeave={handlePointerLeave}
+      onContextMenu={(e) => e.preventDefault()}
     />
   );
 }

@@ -279,7 +279,7 @@ export function ActionBar({
               ? 'No liquid remaining'
               : isGlassFull
                 ? 'Capped at 300 mL — ready to lock in'
-                : 'Hold mouse, touch, or Spacebar'}
+                : 'Hold here, the glass, or Space'}
           </small>
         </button>
 
