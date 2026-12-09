@@ -154,4 +154,8 @@ export type PartyWirePayload =
   | {
       type: 'PARTY_LEAVE';
       playerId: string;
+    }
+  | {
+      /** Host heartbeat; also lets guests estimate the host's clock. */
+      type: 'PARTY_PING';
     };

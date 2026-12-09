@@ -47,6 +47,9 @@ export interface OnlineRoomDeps {
 }
 
 const slotFor = (role: OnlineRole): PlayerSlot => (role === 'host' ? 'p1' : 'p2');
+const PING_INTERVAL_MS = 5000;
+const STALE_AFTER_MS = 20000;
+const roundKey = (m: MatchState) => `${m.matchId}:${m.roundNumber}`;
 
 /**
  * 1v1 online play over a RoomTransport: lobby handshake with one seated
@@ -64,6 +67,13 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
   const [waitingNextOnline, setWaitingNextOnline] = useState(false);
   const [waitingRematchOnline, setWaitingRematchOnline] = useState(false);
   const [onlineError, setOnlineError] = useState<string | null>(null);
+  /** The opponent's reveal failed verification; the match can't continue. */
+  const [revealFailed, setRevealFailed] = useState(false);
+  /** Seated peer has been silent for STALE_AFTER_MS. */
+  const [peerStale, setPeerStale] = useState(false);
+  const peerLastHeardRef = useRef(0);
+  /** Round currently in play (guards against restarting it on re-delivery). */
+  const activeRoundRef = useRef<string | null>(null);
 
   const roomClientRef = useRef<OnlineRoomClient | null>(null);
   /** senderId of the one peer we accept 1v1 messages from (host<->guest). */
@@ -107,7 +117,7 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
     const next = nextOnlineActions(syncRef.current, m, mySlot);
     syncRef.current = next.state;
     if (next.reveal) {
-      client.send({
+      client.sendSticky('reveal', {
         type: 'REVEAL',
         matchId: m.matchId,
         role: mySlot,
@@ -126,6 +136,10 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
     if (current !== m) return; // state moved on while hashing
     const result = onVerifyResult(syncRef.current, m, mySlot, next.verify.round, ok);
     syncRef.current = result.state;
+    if (result.failed) {
+      setRevealFailed(true);
+      return;
+    }
     if (result.resolve) {
       depsRef.current.triggerReveal(m, result.resolve.p1Pour, result.resolve.p2Pour);
     }
@@ -134,12 +148,21 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
   /** App calls this whenever a 1v1 round begins (any mode). */
   const onOnlineRoundStarted = useCallback((nextMatch: MatchState) => {
     syncRef.current = onRoundStarted(syncRef.current, nextMatch);
+    activeRoundRef.current = roundKey(nextMatch);
+    // Entering a new round means the peer already has our previous
+    // commit and reveal (they couldn't have resolved otherwise).
+    roomClientRef.current?.clearSticky('commit');
+    roomClientRef.current?.clearSticky('reveal');
     setWaitingNextOnline(false);
     setOpponentLocked(hasPeerCommitForRound(syncRef.current, nextMatch));
   }, []);
 
   const beginNewMatch = useCallback(() => {
     syncRef.current = onMatchStarted();
+    setRevealFailed(false);
+    const client = roomClientRef.current;
+    client?.clearSticky('nextReady');
+    client?.clearSticky('rematch');
     setWaitingRematchOnline(false);
     depsRef.current.setSummaryOpen(false);
   }, []);
@@ -155,6 +178,9 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
       setOnlineError(null);
       onlinePeerIdRef.current = null;
       syncRef.current = initialOnlineSync();
+      activeRoundRef.current = null;
+      setRevealFailed(false);
+      setPeerStale(false);
       setTransportStatus('connecting');
       depsRef.current.setMode('online');
 
@@ -211,10 +237,14 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
             if (payload.type === 'JOIN_REQ' || payload.type === 'GUEST_PROFILE') return;
           }
 
+          peerLastHeardRef.current = Date.now();
+          setPeerStale(false);
           const m = d.matchRef.current;
           const mySlot = slotFor(role);
 
           switch (payload.type) {
+            case 'PING':
+              return;
             case 'JOIN_REQ':
             case 'GUEST_PROFILE': {
               if (payload.type === 'JOIN_REQ') setPeerConnected(true);
@@ -240,6 +270,7 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
               return;
             }
             case 'START_MATCH': {
+              if (m?.matchId === payload.matchState.matchId) return;
               beginNewMatch();
               d.startRoundUI(payload.matchState, 'guest');
               return;
@@ -249,7 +280,12 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
               const res = recordPeerCommit(syncRef.current, m, mySlot, payload);
               if (!res.accepted) return;
               syncRef.current = res.state;
-              if (payload.round === m.roundNumber) setOpponentLocked(true);
+              // Host's match-start message and our ready signal have clearly arrived.
+              client.clearSticky('start');
+              if (payload.round === m.roundNumber) {
+                setOpponentLocked(true);
+                client.clearSticky('nextReady');
+              }
               void advanceRound();
               return;
             }
@@ -262,7 +298,24 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
             case 'NEXT_READY': {
               if (!m || payload.matchId !== m.matchId) return;
               syncRef.current = { ...syncRef.current, peerNextReadyRound: payload.round };
-              if (syncRef.current.myNextReadyRound === payload.round) {
+              if (
+                activeRoundRef.current === roundKey(m) &&
+                m.roundNumber > payload.round
+              ) {
+                // We already moved on (e.g. rejoined into the next round), so
+                // the peer is waiting on a ready signal we never sent.
+                client.send({
+                  type: 'NEXT_READY',
+                  matchId: m.matchId,
+                  round: payload.round,
+                  role: mySlot,
+                });
+                return;
+              }
+              if (
+                syncRef.current.myNextReadyRound === payload.round &&
+                activeRoundRef.current !== roundKey(m)
+              ) {
                 d.startRoundUI(m, role);
               }
               return;
@@ -270,6 +323,7 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
             case 'REMATCH_READY': {
               syncRef.current = { ...syncRef.current, peerRematchReady: true };
               if (payload.nextMatchState && role === 'guest') {
+                if (m?.matchId === payload.nextMatchState.matchId) return;
                 beginNewMatch();
                 d.startRoundUI(payload.nextMatchState, 'guest');
               } else if (role === 'host' && syncRef.current.myRematchReady && m) {
@@ -282,7 +336,11 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
                   p2Name: 'Guest',
                 });
                 beginNewMatch();
-                client.send({ type: 'REMATCH_READY', role: 'p1', nextMatchState: nextM });
+                client.sendSticky('start', {
+                  type: 'REMATCH_READY',
+                  role: 'p1',
+                  nextMatchState: nextM,
+                });
                 d.startRoundUI(nextM, 'host');
               }
               return;
@@ -356,7 +414,10 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
     onlineRoleRef.current = null;
     setPeerConnected(false);
     setOnlineError(null);
+    setRevealFailed(false);
+    setPeerStale(false);
     onlinePeerIdRef.current = null;
+    activeRoundRef.current = null;
     setTransportStatus('idle');
     try {
       const u = new URL(window.location.href);
@@ -380,7 +441,7 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
       p2Name: 'Guest',
     });
     beginNewMatch();
-    client.send({ type: 'START_MATCH', matchState: m });
+    client.sendSticky('start', { type: 'START_MATCH', matchState: m });
     d.startRoundUI(m, 'host');
   }, [beginNewMatch, peerConnected]);
 
@@ -407,7 +468,7 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
         salt,
         hash,
       });
-      client.send({
+      client.sendSticky('commit', {
         type: 'COMMIT',
         matchId: m.matchId,
         round: m.roundNumber,
@@ -425,7 +486,7 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
     const role = onlineRoleRef.current;
     if (!client || !role) return;
     syncRef.current = { ...syncRef.current, myNextReadyRound: completedRound };
-    client.send({
+    client.sendSticky('nextReady', {
       type: 'NEXT_READY',
       matchId: m.matchId,
       round: completedRound,
@@ -454,15 +515,28 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
           p2Name: m.p2Name,
         });
         beginNewMatch();
-        client.send({ type: 'REMATCH_READY', role: 'p1', nextMatchState: nextM });
+        client.sendSticky('start', { type: 'REMATCH_READY', role: 'p1', nextMatchState: nextM });
         depsRef.current.startRoundUI(nextM, 'host');
       } else {
         setWaitingRematchOnline(true);
-        client.send({ type: 'REMATCH_READY', role: slotFor(role) });
+        client.sendSticky('rematch', { type: 'REMATCH_READY', role: slotFor(role) });
       }
     },
     [beginNewMatch],
   );
+
+  // Heartbeat: ping the seated peer and flag them if they go silent.
+  useEffect(() => {
+    if (!roomCode || !onlineRole || !peerConnected) return;
+    peerLastHeardRef.current = Date.now();
+    const id = window.setInterval(() => {
+      const role = onlineRoleRef.current;
+      if (!role || !roomClientRef.current) return;
+      roomClientRef.current.send({ type: 'PING', role: slotFor(role) });
+      setPeerStale(Date.now() - peerLastHeardRef.current > STALE_AFTER_MS);
+    }, PING_INTERVAL_MS);
+    return () => window.clearInterval(id);
+  }, [roomCode, onlineRole, peerConnected]);
 
   // Tear down on unmount.
   useEffect(() => () => roomClientRef.current?.destroy(), []);
@@ -477,6 +551,8 @@ export function useOnlineRoom(deps: OnlineRoomDeps) {
     waitingNextOnline,
     waitingRematchOnline,
     onlineError,
+    revealFailed,
+    peerStale,
     connectOnlineRoom,
     handleLeaveRoom,
     destroyOnlineClient,

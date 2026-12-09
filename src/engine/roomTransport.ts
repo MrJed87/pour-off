@@ -12,6 +12,7 @@ export const MQTT_BROKERS = [
 const MAX_MESSAGE_BYTES = 256 * 1024;
 const DEDUPE_LIMIT = 800;
 const RECONNECT_PERIOD_MS = 4000;
+export const STICKY_RESEND_MS = 1500;
 
 export interface WireEnvelope<T> {
   senderId: string;
@@ -26,7 +27,8 @@ export interface RoomTransportOptions<T> {
   senderId: string;
   clientIdPrefix: string;
   validate: (payload: unknown) => payload is T;
-  onMessage: (payload: T, senderId: string) => void;
+  /** `ts` is the sender's clock when the envelope was first sent. */
+  onMessage: (payload: T, senderId: string, ts: number) => void;
   onStatusChange: (status: TransportStatus, brokerUrl?: string) => void;
   brokers?: readonly string[];
   /** Injected in tests; defaults to mqtt.connect. */
@@ -60,6 +62,7 @@ export class RoomTransport<T> {
   private closed = false;
   private status: TransportStatus = 'connecting';
   private activeBroker: string | undefined;
+  private sticky = new Map<string, { envelope: WireEnvelope<T>; timer: ReturnType<typeof setInterval> }>();
 
   constructor(opts: RoomTransportOptions<T>) {
     this.opts = opts;
@@ -163,12 +166,18 @@ export class RoomTransport<T> {
 
   private handleRawEnvelope(raw: unknown) {
     if (!isObj(raw)) return;
-    const { senderId, msgId, payload } = raw;
+    const { senderId, msgId, payload, ts } = raw;
     if (!isId(senderId) || !isId(msgId)) return;
     if (senderId === this.senderId) return;
+    if (typeof ts !== 'number' || !Number.isFinite(ts)) return;
 
     const dedupeKey = `${senderId}:${msgId}`;
-    if (this.seenIds.has(dedupeKey)) return;
+    if (this.seenIds.has(dedupeKey)) {
+      // Refresh recency so ids that keep being re-sent are never pruned.
+      this.seenIds.delete(dedupeKey);
+      this.seenIds.add(dedupeKey);
+      return;
+    }
     if (!this.opts.validate(payload)) return;
     this.seenIds.add(dedupeKey);
     if (this.seenIds.size > DEDUPE_LIMIT) {
@@ -176,17 +185,55 @@ export class RoomTransport<T> {
       this.seenIds = new Set(items.slice(items.length - DEDUPE_LIMIT / 2));
     }
 
-    this.opts.onMessage(payload, senderId);
+    this.opts.onMessage(payload, senderId, ts);
   }
 
-  send(payload: T) {
-    if (this.closed) return;
-    const envelope: WireEnvelope<T> = {
+  private makeEnvelope(payload: T): WireEnvelope<T> {
+    return {
       senderId: this.senderId,
       msgId: `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`,
       ts: Date.now(),
       payload,
     };
+  }
+
+  send(payload: T) {
+    if (this.closed) return;
+    this.publish(this.makeEnvelope(payload));
+  }
+
+  /**
+   * Send `payload` and keep re-publishing the *same* envelope every
+   * STICKY_RESEND_MS until `clearSticky(key)`. Receivers drop the repeats by
+   * msgId, so handlers run once, while a peer that missed the first copy
+   * (broker hiccup, brief disconnect) still gets a later one.
+   */
+  sendSticky(key: string, payload: T) {
+    if (this.closed) return;
+    this.clearSticky(key);
+    const envelope = this.makeEnvelope(payload);
+    this.publish(envelope);
+    const timer = setInterval(() => this.publish(envelope), STICKY_RESEND_MS);
+    this.sticky.set(key, { envelope, timer });
+  }
+
+  clearSticky(key: string) {
+    const entry = this.sticky.get(key);
+    if (!entry) return;
+    clearInterval(entry.timer);
+    this.sticky.delete(key);
+  }
+
+  hasSticky(key: string): boolean {
+    return this.sticky.has(key);
+  }
+
+  clearAllSticky() {
+    for (const key of Array.from(this.sticky.keys())) this.clearSticky(key);
+  }
+
+  private publish(envelope: WireEnvelope<T>) {
+    if (this.closed) return;
     const text = JSON.stringify(envelope);
 
     for (const slot of this.slots) {
@@ -208,6 +255,7 @@ export class RoomTransport<T> {
   }
 
   destroy() {
+    this.clearAllSticky();
     this.closed = true;
     for (const slot of this.slots) {
       try {

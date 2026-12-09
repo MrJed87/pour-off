@@ -79,7 +79,7 @@ describe('RoomTransport', () => {
     clients[1].deliver(env);
     clients[2].deliver(env);
     expect(onMessage).toHaveBeenCalledTimes(1);
-    expect(onMessage).toHaveBeenCalledWith({ type: 'HELLO', n: 7 }, 'peer_1');
+    expect(onMessage).toHaveBeenCalledWith({ type: 'HELLO', n: 7 }, 'peer_1', 1);
     transport.destroy();
   });
 
@@ -110,6 +110,40 @@ describe('RoomTransport', () => {
     // A broker coming back restores mqtt status.
     clients[0].goOnline();
     expect(transport.getStatus()).toBe('mqtt');
+    transport.destroy();
+  });
+
+  it('re-sends a sticky message with the same msgId until cleared', () => {
+    vi.useFakeTimers();
+    try {
+      const { clients, transport } = setup();
+      clients[0].goOnline();
+      transport.sendSticky('commit', { type: 'HELLO', n: 3 });
+      expect(clients[0].published).toHaveLength(1);
+      vi.advanceTimersByTime(3100);
+      expect(clients[0].published).toHaveLength(3);
+      const ids = clients[0].published.map((t) => JSON.parse(t).msgId);
+      expect(new Set(ids).size).toBe(1);
+
+      transport.clearSticky('commit');
+      vi.advanceTimersByTime(5000);
+      expect(clients[0].published).toHaveLength(3);
+      expect(transport.hasSticky('commit')).toBe(false);
+
+      transport.sendSticky('a', { type: 'HELLO', n: 4 });
+      transport.destroy();
+      vi.advanceTimersByTime(5000);
+      expect(clients[0].published).toHaveLength(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('runs the handler once for repeated copies of a sticky message', () => {
+    const { clients, onMessage, transport } = setup();
+    const env = { senderId: 'peer_1', msgId: 'm9', ts: 5, payload: { type: 'HELLO', n: 9 } };
+    for (let i = 0; i < 5; i++) clients[i % 3].deliver(env);
+    expect(onMessage).toHaveBeenCalledTimes(1);
     transport.destroy();
   });
 });

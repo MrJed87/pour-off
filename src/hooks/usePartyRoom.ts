@@ -43,6 +43,13 @@ import { soundEngine } from '../engine/audio';
 import type { StageViewMode } from '../components/TableCanvas';
 import type { PourLoop } from './usePourLoop';
 
+/** Host resolves this long after requesting reveals, even if some are missing. */
+const REVEAL_DEADLINE_MS = 8000;
+/** Grace after the round timer before the host forces reveals. */
+const TIMER_GRACE_MS = 2500;
+const PING_INTERVAL_MS = 5000;
+const STALE_AFTER_MS = 20000;
+
 const BOT_NAMES = [
   'Bot Nova',
   'Bot Blitz',
@@ -122,6 +129,18 @@ export function usePartyRoom(deps: PartyRoomDeps) {
   partyMyFlavorRef.current = partyMyFlavor;
 
   const partyRoundSyncRef = useRef<PartyRoundSync>(initialPartySync());
+  /** `${matchId}:${round}` of the round currently in play (guards re-delivery). */
+  const partyActiveRoundRef = useRef<string | null>(null);
+  /** Guests: best estimate of (host clock − local clock), in ms. */
+  const hostClockOffsetRef = useRef<number | null>(null);
+  /** Guests: when we last heard from the host. */
+  const hostLastHeardRef = useRef(0);
+  const [partyHostStale, setPartyHostStale] = useState(false);
+  /** Host: timer that force-resolves a round if reveals don't all arrive. */
+  const revealDeadlineTimerRef = useRef<number | null>(null);
+  /** Round for which the timer's auto-lock / forced reveal already fired. */
+  const timerFiredForRef = useRef<string | null>(null);
+  const lockingInRef = useRef(false);
 
 
   // ==================== PARTY MODE (2–10 PLAYERS) ====================
@@ -159,6 +178,13 @@ export function usePartyRoom(deps: PartyRoomDeps) {
     [],
   );
 
+  const clearRevealDeadline = () => {
+    if (revealDeadlineTimerRef.current !== null) {
+      window.clearTimeout(revealDeadlineTimerRef.current);
+      revealDeadlineTimerRef.current = null;
+    }
+  };
+
   const startPartyRoundUI = useCallback(
     (
       nextPartyMatch: PartyMatchState,
@@ -180,10 +206,22 @@ export function usePartyRoom(deps: PartyRoomDeps) {
       setPartyViewMode(myEliminated ? 'waiting_opponent' : 'pouring');
 
       partyRoundSyncRef.current = initialPartySync();
+      partyActiveRoundRef.current = `${nextPartyMatch.matchId}:${nextPartyMatch.roundNumber}`;
+      lockingInRef.current = false;
+      const client = partyClientRef.current;
+      client?.clearSticky('commit');
+      client?.clearSticky('reveal');
+      client?.clearSticky('resolved');
+      client?.clearSticky('revealReq');
+      clearRevealDeadline();
 
       const timerSec = nextPartyMatch.settings.roundTimerSec;
       if (timerSec > 0) {
-        const startTs = roundStartedAt ?? Date.now();
+        // roundStartedAt is on the host's clock; convert to ours.
+        const offset =
+          partyRoleRef.current === 'host' ? 0 : (hostClockOffsetRef.current ?? 0);
+        const startTs =
+          roundStartedAt !== undefined ? roundStartedAt - offset : Date.now();
         const deadline = startTs + timerSec * 1000;
         setPartyRoundDeadline(deadline);
         setPartyTimeLeft(
@@ -201,16 +239,31 @@ export function usePartyRoom(deps: PartyRoomDeps) {
     [],
   );
 
-  const hostTryResolvePartyRound = useCallback(() => {
+  const hostTryResolvePartyRound = useCallback((force = false) => {
     const pm = partyMatchRef.current;
     const client = partyClientRef.current;
     if (!pm || !client || partyRoleRef.current !== 'host') return;
-    const taken = takeResolvablePours(partyRoundSyncRef.current, pm, (botId) =>
-      decidePartyBotPour(pm, botId),
+    const taken = takeResolvablePours(
+      partyRoundSyncRef.current,
+      pm,
+      (botId) => decidePartyBotPour(pm, botId),
+      force,
     );
     partyRoundSyncRef.current = taken.state;
     const poursById = taken.poursById;
     if (!poursById) return;
+    clearRevealDeadline();
+    client.clearSticky('revealReq');
+    client.clearSticky('roundStart');
+    if (taken.missingIds && taken.missingIds.length > 0) {
+      const missing = new Set(taken.missingIds);
+      const nextList = partyPlayersRef.current.map((p) =>
+        missing.has(p.id) ? { ...p, connected: false } : p,
+      );
+      setPartyPlayers(nextList);
+      partyPlayersRef.current = nextList;
+      broadcastPartyRoster(nextList);
+    }
 
     const { nextState, record } = resolvePartyRound(pm, poursById);
     setPartyMatch(nextState);
@@ -225,7 +278,7 @@ export function usePartyRoom(deps: PartyRoomDeps) {
       setTimeout(() => soundEngine.playCloseCallSlide(), 520);
     }
 
-    client.send({
+    client.sendSticky('resolved', {
       type: 'PARTY_ROUND_RESOLVED',
       matchId: pm.matchId,
       round: pm.roundNumber,
@@ -248,12 +301,19 @@ export function usePartyRoom(deps: PartyRoomDeps) {
       partyRoundSyncRef.current = plan.state;
       if (!plan.lockedIds) return;
 
-      client.send({
+      client.sendSticky('revealReq', {
         type: 'PARTY_REQUEST_REVEAL',
         matchId: pm.matchId,
         round: pm.roundNumber,
         lockedIds: plan.lockedIds,
       });
+
+      // Don't wait forever on a player who committed but never reveals.
+      clearRevealDeadline();
+      revealDeadlineTimerRef.current = window.setTimeout(() => {
+        revealDeadlineTimerRef.current = null;
+        if (partyMatchRef.current === pm) hostTryResolvePartyRound(true);
+      }, REVEAL_DEADLINE_MS);
 
       hostTryResolvePartyRound();
     },
@@ -281,7 +341,7 @@ export function usePartyRoom(deps: PartyRoomDeps) {
     if (record.isCloseCall) {
       setTimeout(() => soundEngine.playCloseCallSlide(), 550);
     }
-    client.send({
+    client.sendSticky('resolved', {
       type: 'PARTY_RUN_FINAL',
       matchId: pm.matchId,
       nextState,
@@ -297,6 +357,11 @@ export function usePartyRoom(deps: PartyRoomDeps) {
       const clean = normalizeRoomCode(code);
       partyHostIdRef.current = null;
       partyKickedIdsRef.current = new Set();
+      hostClockOffsetRef.current = null;
+      hostLastHeardRef.current = Date.now();
+      partyActiveRoundRef.current = null;
+      setPartyHostStale(false);
+      clearRevealDeadline();
       depsRef.current.setMode(format);
       setPartyRole(role);
       partyRoleRef.current = role;
@@ -332,7 +397,7 @@ export function usePartyRoom(deps: PartyRoomDeps) {
         onStatusChange: (status) => {
           setPartyTransportStatus(status);
         },
-        onMessage: (payload: PartyWirePayload, senderId: string) => {
+        onMessage: (payload: PartyWirePayload, senderId: string, ts: number) => {
           // ---- Sender binding ----
           if (role === 'host') {
             // Players may only speak for themselves.
@@ -353,6 +418,15 @@ export function usePartyRoom(deps: PartyRoomDeps) {
             }
             // Guests only take instructions from the seated host.
             if (senderId !== partyHostIdRef.current) return;
+            hostLastHeardRef.current = Date.now();
+            setPartyHostStale(false);
+            // ts is the host's clock at first send; re-sent copies are older,
+            // so the max over messages is the least-delayed estimate.
+            const est = ts - Date.now();
+            if (hostClockOffsetRef.current === null || est > hostClockOffsetRef.current) {
+              hostClockOffsetRef.current = est;
+            }
+            if (payload.type === 'PARTY_PING') return;
           }
 
           if (payload.type === 'PARTY_JOIN_REQ' && role === 'host') {
@@ -421,8 +495,18 @@ export function usePartyRoom(deps: PartyRoomDeps) {
               setPartyMyFlavor(me.flavor);
               partyMyFlavorRef.current = me.flavor;
             }
-            if (payload.started && payload.matchState && !partyMatchRef.current) {
-              startPartyRoundUI(payload.matchState, client.senderId);
+            // Adopt the host's match if we have none, or if we fell behind
+            // (e.g. missed a round result) — this doubles as a resync.
+            const cur = partyMatchRef.current;
+            const hostState = payload.matchState;
+            if (
+              payload.started &&
+              hostState &&
+              (!cur ||
+                (cur.matchId === hostState.matchId &&
+                  cur.roundNumber < hostState.roundNumber))
+            ) {
+              startPartyRoundUI(hostState, client.senderId);
             }
           } else if (payload.type === 'PARTY_ROOM_FULL' && role === 'guest') {
             if (payload.targetPlayerId === client.senderId) {
@@ -457,6 +541,7 @@ export function usePartyRoom(deps: PartyRoomDeps) {
               broadcastPartyRoster(nextList);
             }
           } else if (payload.type === 'PARTY_START_MATCH' && role === 'guest') {
+            if (partyMatchRef.current?.matchId === payload.matchState.matchId) return;
             startPartyRoundUI(
               payload.matchState,
               client.senderId,
@@ -475,6 +560,14 @@ export function usePartyRoom(deps: PartyRoomDeps) {
             );
             if (!recorded.accepted) return;
             partyRoundSyncRef.current = recorded.state;
+            if (partyPlayersRef.current.some((p) => p.id === payload.playerId && !p.connected)) {
+              const nextList = partyPlayersRef.current.map((p) =>
+                p.id === payload.playerId ? { ...p, connected: true } : p,
+              );
+              setPartyPlayers(nextList);
+              partyPlayersRef.current = nextList;
+              broadcastPartyRoster(nextList);
+            }
             const locked = computeLockedIds(recorded.state, pm);
             setPartyLockedIds(locked);
             client.send({
@@ -490,14 +583,16 @@ export function usePartyRoom(deps: PartyRoomDeps) {
               return;
             }
             setPartyLockedIds(payload.lockedIds);
+            if (payload.lockedIds.includes(client.senderId)) client.clearSticky('commit');
           } else if (payload.type === 'PARTY_REQUEST_REVEAL' && role === 'guest') {
             const pm = partyMatchRef.current;
             if (!pm || payload.matchId !== pm.matchId || payload.round !== pm.roundNumber) {
               return;
             }
             const myCommit = partyRoundSyncRef.current.myCommit;
+            client.clearSticky('commit');
             if (myCommit && myCommit.round === pm.roundNumber) {
-              client.send({
+              client.sendSticky('reveal', {
                 type: 'PARTY_REVEAL_SUBMIT',
                 matchId: pm.matchId,
                 round: pm.roundNumber,
@@ -534,7 +629,11 @@ export function usePartyRoom(deps: PartyRoomDeps) {
             });
           } else if (payload.type === 'PARTY_ROUND_RESOLVED' && role === 'guest') {
             const pm = partyMatchRef.current;
-            if (!pm || payload.matchId !== pm.matchId) return;
+            if (!pm || payload.matchId !== pm.matchId || payload.round !== pm.roundNumber) {
+              return;
+            }
+            client.clearSticky('commit');
+            client.clearSticky('reveal');
             setPartyMatch(payload.nextState);
             partyMatchRef.current = payload.nextState;
             setPartyRevealRecord(payload.record);
@@ -548,7 +647,7 @@ export function usePartyRoom(deps: PartyRoomDeps) {
             }
           } else if (payload.type === 'PARTY_RUN_FINAL' && role === 'guest') {
             const pm = partyMatchRef.current;
-            if (!pm || payload.matchId !== pm.matchId) return;
+            if (!pm || payload.matchId !== pm.matchId || !pm.pendingFinalShowdown) return;
             setPartyMatch(payload.nextState);
             partyMatchRef.current = payload.nextState;
             setPartyRevealRecord(payload.record);
@@ -563,6 +662,19 @@ export function usePartyRoom(deps: PartyRoomDeps) {
           } else if (payload.type === 'PARTY_NEXT_ROUND' && role === 'guest') {
             const pm = partyMatchRef.current;
             if (!pm || payload.matchId !== pm.matchId) return;
+            if (partyActiveRoundRef.current === `${pm.matchId}:${payload.roundNumber}`) {
+              return; // already playing this round
+            }
+            if (payload.roundNumber !== pm.roundNumber) {
+              // We missed a result — ask the host for the current state.
+              client.send({
+                type: 'PARTY_JOIN_REQ',
+                playerId: client.senderId,
+                name: partyMyNameRef.current.trim() || 'Guest',
+                flavor: partyMyFlavorRef.current,
+              });
+              return;
+            }
             startPartyRoundUI(pm, client.senderId, payload.roundStartedAt);
           }
         },
@@ -807,12 +919,12 @@ export function usePartyRoom(deps: PartyRoomDeps) {
       },
     });
     const roundStartedAt = Date.now();
-    partyClientRef.current.send({
+    startPartyRoundUI(pm, partyMyIdRef.current, roundStartedAt);
+    partyClientRef.current.sendSticky('roundStart', {
       type: 'PARTY_START_MATCH',
       matchState: pm,
       roundStartedAt,
     });
-    startPartyRoundUI(pm, partyMyIdRef.current, roundStartedAt);
   };
 
   const handlePartyLockIn = useCallback(async () => {
@@ -821,6 +933,8 @@ export function usePartyRoom(deps: PartyRoomDeps) {
     const myId = partyMyIdRef.current;
     if (!pm || !client || !myId || partyViewMode !== 'pouring') return;
     if (isPlayerEliminated(pm, myId)) return;
+    if (lockingInRef.current) return; // e.g. timer tick while hashing
+    lockingInRef.current = true;
 
     const poured = depsRef.current.pour.stopForLockIn();
     const salt = generateSalt();
@@ -854,7 +968,7 @@ export function usePartyRoom(deps: PartyRoomDeps) {
       });
       hostRequestPartyReveal(false);
     } else {
-      client.send({
+      client.sendSticky('commit', {
         type: 'PARTY_COMMIT',
         matchId: pm.matchId,
         round: pm.roundNumber,
@@ -879,10 +993,12 @@ export function usePartyRoom(deps: PartyRoomDeps) {
         if (partyViewMode === 'pouring') {
           void handlePartyLockIn();
         }
-        if (partyRoleRef.current === 'host') {
+        const roundKey = partyActiveRoundRef.current;
+        if (partyRoleRef.current === 'host' && timerFiredForRef.current !== roundKey) {
+          timerFiredForRef.current = roundKey;
           window.setTimeout(() => {
-            hostRequestPartyReveal(true);
-          }, 1500);
+            if (partyActiveRoundRef.current === roundKey) hostRequestPartyReveal(true);
+          }, TIMER_GRACE_MS);
         }
       }
     };
@@ -903,13 +1019,13 @@ export function usePartyRoom(deps: PartyRoomDeps) {
     if (!pm || !client || partyRoleRef.current !== 'host') return;
     if (pm.winnerIds.length > 0 || pm.pendingFinalShowdown) return;
     const roundStartedAt = Date.now();
-    client.send({
+    startPartyRoundUI(pm, partyMyIdRef.current, roundStartedAt);
+    client.sendSticky('roundStart', {
       type: 'PARTY_NEXT_ROUND',
       matchId: pm.matchId,
       roundNumber: pm.roundNumber,
       roundStartedAt,
     });
-    startPartyRoundUI(pm, partyMyIdRef.current, roundStartedAt);
   }, [startPartyRoundUI]);
 
   const handlePartyRevealSettled = useCallback(() => {
@@ -981,8 +1097,30 @@ export function usePartyRoom(deps: PartyRoomDeps) {
       : null;
 
 
+  // Host heartbeat; guests watch for a silent host.
+  useEffect(() => {
+    if (!partyRoomCode || !partyRole) return;
+    const id = window.setInterval(() => {
+      const client = partyClientRef.current;
+      if (!client) return;
+      if (partyRoleRef.current === 'host') {
+        client.send({ type: 'PARTY_PING' });
+      } else if (partyHostIdRef.current) {
+        setPartyHostStale(Date.now() - hostLastHeardRef.current > STALE_AFTER_MS);
+      }
+    }, PING_INTERVAL_MS);
+    return () => window.clearInterval(id);
+  }, [partyRoomCode, partyRole]);
+
   // Tear down on unmount.
-  useEffect(() => () => partyClientRef.current?.destroy(), []);
+  useEffect(
+    () => () => {
+      clearRevealDeadline();
+      partyClientRef.current?.destroy();
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
 
   /** Lobby: switch the selected party format before a room exists. */
   const setPartyFormat = useCallback((format: PartyFormat) => {
@@ -1003,6 +1141,7 @@ export function usePartyRoom(deps: PartyRoomDeps) {
     partyError,
     partyMatch,
     partyMatchRef,
+    partyHostStale,
     partyViewMode,
     partyLockedIds,
     partyRevealRecord,

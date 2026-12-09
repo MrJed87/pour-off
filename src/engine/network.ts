@@ -156,7 +156,7 @@ export function loadOrCreateSenderId(
 }
 
 export interface OnlineRoomCallbacks {
-  onMessage: (payload: RoomWirePayload, senderId: string) => void;
+  onMessage: (payload: RoomWirePayload, senderId: string, ts: number) => void;
   onStatusChange: (status: TransportStatus, brokerUrl?: string) => void;
 }
 
@@ -190,6 +190,19 @@ export class OnlineRoomClient {
 
   send(payload: RoomWirePayload) {
     this.transport.send(payload);
+  }
+
+  /** Re-send until cleared (see RoomTransport.sendSticky). */
+  sendSticky(key: string, payload: RoomWirePayload) {
+    this.transport.sendSticky(key, payload);
+  }
+
+  clearSticky(key: string) {
+    this.transport.clearSticky(key);
+  }
+
+  hasSticky(key: string): boolean {
+    return this.transport.hasSticky(key);
   }
 
   destroy() {

@@ -12,6 +12,8 @@ import { FLAVORS, type TransportStatus } from '../engine/types';
 import type { PartyMatchState } from '../engine/partyTypes';
 
 interface PartyHUDProps {
+  /** Players who missed the last reveal deadline. */
+  offlineIds?: string[];
   match: PartyMatchState;
   myPlayerId: string;
   displayScores: Record<string, number>;
@@ -45,7 +47,9 @@ export function PartyHUD({
   onToggleMute,
   onOpenRules,
   onExitToLobby,
+  offlineIds = [],
 }: PartyHUDProps) {
+  const offlineSet = new Set(offlineIds);
   const lockedSet = new Set(lockedIds);
   const elimSet = new Set(displayEliminatedIds);
   const aliveCount = match.players.length - elimSet.size;
@@ -159,6 +163,7 @@ export function PartyHUD({
               <span className="party-chip-name">
                 {p.name}
                 {isMe ? ' (You)' : ''}
+                {offlineSet.has(p.id) ? ' · offline' : ''}
               </span>
               {match.format === 'elimination' ? (
                 isOut ? (

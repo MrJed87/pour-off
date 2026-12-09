@@ -37,7 +37,7 @@ export function readPartyInviteFromUrl(): {
 }
 
 export interface PartyRoomCallbacks {
-  onMessage: (payload: PartyWirePayload, senderId: string) => void;
+  onMessage: (payload: PartyWirePayload, senderId: string, ts: number) => void;
   onStatusChange: (status: TransportStatus, brokerUrl?: string) => void;
 }
 
@@ -67,6 +67,19 @@ export class PartyRoomClient {
 
   send(payload: PartyWirePayload) {
     this.transport.send(payload);
+  }
+
+  /** Re-send until cleared (see RoomTransport.sendSticky). */
+  sendSticky(key: string, payload: PartyWirePayload) {
+    this.transport.sendSticky(key, payload);
+  }
+
+  clearSticky(key: string) {
+    this.transport.clearSticky(key);
+  }
+
+  hasSticky(key: string): boolean {
+    return this.transport.hasSticky(key);
   }
 
   destroy() {

@@ -112,15 +112,17 @@ export function takeResolvablePours(
   s: PartyRoundSync,
   pm: PartyMatchState,
   botPour: (botId: string) => number,
-): { state: PartyRoundSync; poursById?: Record<string, number> } {
+  /** Reveal deadline passed: resolve anyway, missing reveals pour 0. */
+  force = false,
+): { state: PartyRoundSync; poursById?: Record<string, number>; missingIds?: string[] } {
   if (s.resolvedRound === pm.roundNumber) return { state: s };
   if (s.revealRequestedForRound !== pm.roundNumber) return { state: s };
-  const allIn = s.expectedRevealIds.every((id) => s.revealsByPlayer[id] !== undefined);
-  if (!allIn) return { state: s };
+  const missingIds = s.expectedRevealIds.filter((id) => s.revealsByPlayer[id] === undefined);
+  if (missingIds.length > 0 && !force) return { state: s };
 
   const poursById: Record<string, number> = {};
   for (const p of getAlivePartyPlayers(pm)) {
     poursById[p.id] = p.isBot ? botPour(p.id) : (s.revealsByPlayer[p.id] ?? 0);
   }
-  return { state: { ...s, resolvedRound: pm.roundNumber }, poursById };
+  return { state: { ...s, resolvedRound: pm.roundNumber }, poursById, missingIds };
 }

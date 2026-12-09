@@ -303,6 +303,8 @@ export function isPartyWirePayload(v: unknown): v is PartyWirePayload {
       );
     case 'PARTY_LEAVE':
       return isId(v.playerId);
+    case 'PARTY_PING':
+      return true;
     default:
       return false;
   }

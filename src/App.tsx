@@ -96,6 +96,8 @@ export function App() {
     waitingNextOnline,
     waitingRematchOnline,
     onlineError,
+    revealFailed,
+    peerStale,
     connectOnlineRoom,
     handleLeaveRoom,
     handleStartOnlineMatch,
@@ -120,6 +122,7 @@ export function App() {
     partyMyFlavor,
     partySettings,
     partyError,
+    partyHostStale,
     partyMatch,
     partyViewMode,
     partyLockedIds,
@@ -656,6 +659,7 @@ export function App() {
             displayRoundNumber={partyDisplayRound}
             displayIsFinal={partyDisplayIsFinal}
             lockedIds={partyLockedIds}
+            offlineIds={partyPlayers.filter((p) => !p.connected).map((p) => p.id)}
             showLockedStatus={partyViewMode !== 'revealing'}
             timeLeftSec={partyTimeLeft}
             transportStatus={partyTransportStatus}
@@ -876,6 +880,27 @@ export function App() {
           )}
         </>
       ) : null}
+
+      {(() => {
+        let message: string | null = null;
+        if (match?.mode === 'online' && revealFailed) {
+          message =
+            "Your opponent's reveal didn't match what they locked in. This match is void.";
+        } else if (match?.mode === 'online' && peerStale && match.winner === null) {
+          message = 'Opponent disconnected — waiting for them to come back…';
+        } else if (partyMatch && partyRole === 'guest' && partyHostStale) {
+          message = 'Lost contact with the host — waiting for them to come back…';
+        }
+        if (!message) return null;
+        return (
+          <div className="connection-banner" role="alert">
+            <span>{message}</span>
+            <button type="button" onClick={handleExitToLobby}>
+              Leave
+            </button>
+          </div>
+        );
+      })()}
 
       <RulesDialog open={rulesOpen} onClose={() => setRulesOpen(false)} />
 

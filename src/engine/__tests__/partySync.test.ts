@@ -68,4 +68,21 @@ describe('partySync (host)', () => {
     s = planRevealRequest(s, m, 'host', true).state;
     expect(takeResolvablePours(s, m, () => 5).poursById).toEqual({ host: 40, g1: 0, bot: 5 });
   });
+
+  it('resolves on the reveal deadline with missing reveals as 0 mL', () => {
+    const m = pm();
+    let s: PartyRoundSync = initialPartySync();
+    s = recordPartyCommit(s, m, 'host', H(1)).state;
+    s = recordPartyCommit(s, m, 'g1', H(2)).state;
+    s = planRevealRequest(s, m, 'host', false).state;
+    s = recordVerifiedReveal(s, 'host', 40);
+
+    expect(takeResolvablePours(s, m, () => 7).poursById).toBeUndefined();
+    const forced = takeResolvablePours(s, m, () => 7, true);
+    expect(forced.poursById).toEqual({ host: 40, g1: 0, bot: 7 });
+    expect(forced.missingIds).toEqual(['g1']);
+    // Only resolves once.
+    expect(takeResolvablePours(forced.state, m, () => 7, true).poursById).toBeUndefined();
+  });
 });
+
