@@ -102,6 +102,7 @@ describe('RoomTransport', () => {
     [...a.clients, ...b.clients].forEach((c) => c.goOnline());
 
     a.transport.send({ type: 'HELLO', n: 7 });
+    await vi.waitFor(() => expect(b.onMessage).toHaveBeenCalled());
     await flush();
     expect(bus.publishedTo('wss://a')).toHaveLength(1);
     expect(bus.publishedTo('wss://b')).toHaveLength(1);
@@ -118,7 +119,7 @@ describe('RoomTransport', () => {
     const a = await makeTransport(bus, alice);
     a.clients.forEach((c) => c.goOnline());
     a.transport.send({ type: 'HELLO', n: 31337 });
-    await flush();
+    await vi.waitFor(() => expect(bus.publishedTo('wss://a')).toHaveLength(1));
     const wire = bus.publishedTo('wss://a')[0];
     expect(wire).not.toContain('31337');
     expect(wire).not.toContain('HELLO');
@@ -152,7 +153,7 @@ describe('RoomTransport', () => {
     [...a.clients, ...b.clients].forEach((c) => c.goOnline());
 
     a.transport.sendSticky('commit', { type: 'HELLO', n: 3 });
-    await new Promise((r) => setTimeout(r, 100));
+    await vi.waitFor(() => expect(a.clients[0].published.length).toBeGreaterThanOrEqual(3));
     const sent = a.clients[0].published.length;
     expect(sent).toBeGreaterThanOrEqual(3);
     expect(new Set(a.clients[0].published).size).toBe(1); // identical envelope
@@ -173,8 +174,7 @@ describe('RoomTransport', () => {
     [...a.clients, ...b.clients].forEach((c) => c.goOnline());
     a.transport.send({ type: 'HELLO', n: 99 });
     a.transport.destroy();
-    await flush();
-    expect(b.onMessage).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(b.onMessage).toHaveBeenCalledTimes(1));
     b.transport.destroy();
   });
 
