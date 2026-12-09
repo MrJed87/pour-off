@@ -212,6 +212,9 @@ export class RoomTransport<T> {
     for (const slot of this.slots) {
       try {
         slot.client.removeAllListeners();
+        // A pending connack timer can still emit 'error' after teardown;
+        // without a listener EventEmitter would throw it as uncaught.
+        slot.client.on('error', () => {});
         slot.client.end(true);
       } catch {
         // ignore
