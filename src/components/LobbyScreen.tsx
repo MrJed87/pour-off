@@ -57,6 +57,7 @@ interface LobbyScreenProps {
   roomCode: string | null;
   transportStatus: TransportStatus;
   peerConnected: boolean;
+  onlineError: string | null;
   onCreateRoom: () => void;
   onJoinRoom: (code: string) => void;
   onLeaveRoom: () => void;
@@ -103,6 +104,7 @@ export function LobbyScreen({
   roomCode,
   transportStatus,
   peerConnected,
+  onlineError,
   onCreateRoom,
   onJoinRoom,
   onLeaveRoom,
@@ -387,6 +389,11 @@ export function LobbyScreen({
                         ? 'Share the invite link or room code above with a friend.'
                         : 'Connecting to Host...'}
                   </div>
+                  {onlineError && (
+                    <div className="party-error-banner" role="alert">
+                      {onlineError}
+                    </div>
+                  )}
                 </>
               )}
             </div>
