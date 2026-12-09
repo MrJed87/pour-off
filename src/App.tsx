@@ -37,7 +37,8 @@ import {
   type RoomWirePayload,
 } from './engine/network';
 import {
-  MAX_PARTY_PLAYERS,
+  DEFAULT_ROUND_TIMER_SEC,
+  type PartyFormat,
   type PartyMatchState,
   type PartyPlayer,
   type PartyRoundRecord,
@@ -47,15 +48,18 @@ import {
 import {
   createPartyMatchState,
   decidePartyBotPour,
+  getAlivePartyPlayers,
+  getFormatPlayerLimits,
   getPartyMaxPourTenths,
   getPartyMinPourTenths,
   isPartyAntiStallActive,
-  isPartySuddenDeath,
+  isPlayerEliminated,
+  resolveEliminationFinal,
   resolvePartyRound,
 } from './engine/partyRules';
 import {
   PartyRoomClient,
-  readPartyCodeFromUrl,
+  readPartyInviteFromUrl,
 } from './engine/partyNetwork';
 import { soundEngine } from './engine/audio';
 import { LobbyScreen } from './components/LobbyScreen';
@@ -156,8 +160,9 @@ export function App() {
   const [partyMyName, setPartyMyName] = useState('Player');
   const [partyMyFlavor, setPartyMyFlavor] = useState<FlavorId>('glacier');
   const [partySettings, setPartySettings] = useState<PartySettings>({
-    targetWins: 3,
+    format: 'race',
     visibility: 'hidden',
+    roundTimerSec: DEFAULT_ROUND_TIMER_SEC,
   });
   const [partyError, setPartyError] = useState<string | null>(null);
   const [partyMatch, setPartyMatch] = useState<PartyMatchState | null>(null);
@@ -167,6 +172,8 @@ export function App() {
     useState<PartyRoundRecord | null>(null);
   const [partyRevealSettled, setPartyRevealSettled] = useState(false);
   const [partySummaryOpen, setPartySummaryOpen] = useState(false);
+  const [partyRoundDeadline, setPartyRoundDeadline] = useState<number | null>(null);
+  const [partyTimeLeft, setPartyTimeLeft] = useState<number | null>(null);
 
   const partyClientRef = useRef<PartyRoomClient | null>(null);
   const partyRoleRef = useRef(partyRole);
@@ -624,20 +631,24 @@ export function App() {
   );
 
   const startPartyRoundUI = useCallback(
-    (nextPartyMatch: PartyMatchState, myIdOverride?: string | null) => {
+    (
+      nextPartyMatch: PartyMatchState,
+      myIdOverride?: string | null,
+      roundStartedAt?: number,
+    ) => {
       const myId = myIdOverride ?? partyMyIdRef.current ?? '';
-      const suddenDeath = isPartySuddenDeath(nextPartyMatch);
       setPartyMatch(nextPartyMatch);
       partyMatchRef.current = nextPartyMatch;
       setPartyRevealRecord(null);
       setPartyRevealSettled(false);
-      setPartyViewMode('pouring');
       setPartySummaryOpen(false);
 
-      const botIds = nextPartyMatch.players
-        .filter((p) => p.isBot)
-        .map((p) => p.id);
-      setPartyLockedIds(botIds);
+      const alive = getAlivePartyPlayers(nextPartyMatch);
+      const aliveBotIds = alive.filter((p) => p.isBot).map((p) => p.id);
+      setPartyLockedIds(aliveBotIds);
+
+      const myEliminated = isPlayerEliminated(nextPartyMatch, myId);
+      setPartyViewMode(myEliminated ? 'waiting_opponent' : 'pouring');
 
       partyRoundSyncRef.current = {
         myCommit: undefined,
@@ -648,12 +659,22 @@ export function App() {
         resolvedRound: -1,
       };
 
-      if (suddenDeath) {
-        soundEngine.playRoundResult('sudden_death');
+      const timerSec = nextPartyMatch.settings.roundTimerSec;
+      if (timerSec > 0) {
+        const startTs = roundStartedAt ?? Date.now();
+        const deadline = startTs + timerSec * 1000;
+        setPartyRoundDeadline(deadline);
+        setPartyTimeLeft(
+          Math.max(0, Math.ceil((deadline - Date.now()) / 1000)),
+        );
+      } else {
+        setPartyRoundDeadline(null);
+        setPartyTimeLeft(null);
       }
 
-      const myRem = nextPartyMatch.remaining[myId] ?? BOTTLE_CAPACITY_TENTHS;
-      resetPourBuffer(myRem, suddenDeath);
+      const myRem =
+        nextPartyMatch.remaining[myId] ?? nextPartyMatch.bottleCapacityTenths;
+      resetPourBuffer(myRem, false);
     },
     [resetPourBuffer],
   );
@@ -671,8 +692,9 @@ export function App() {
     if (!allExpectedRevealed) return;
 
     sync.resolvedRound = pm.roundNumber;
+    const alive = getAlivePartyPlayers(pm);
     const poursById: Record<string, number> = {};
-    for (const p of pm.players) {
+    for (const p of alive) {
       if (p.isBot) {
         poursById[p.id] = decidePartyBotPour(pm, p.id);
       } else {
@@ -686,6 +708,8 @@ export function App() {
     setPartyRevealRecord(record);
     setPartyRevealSettled(false);
     setPartyViewMode('revealing');
+    setPartyRoundDeadline(null);
+    setPartyTimeLeft(null);
     soundEngine.playDividerLift();
     if (record.isCloseCall) {
       setTimeout(() => soundEngine.playCloseCallSlide(), 520);
@@ -708,16 +732,16 @@ export function App() {
       const sync = partyRoundSyncRef.current;
       if (sync.revealRequestedForRound === pm.roundNumber) return;
 
-      const humanIds = pm.players.filter((p) => !p.isBot).map((p) => p.id);
-      const committedHumans = humanIds.filter(
+      const alive = getAlivePartyPlayers(pm);
+      const aliveHumanIds = alive.filter((p) => !p.isBot).map((p) => p.id);
+      const committedHumans = aliveHumanIds.filter(
         (id) => sync.commitsByPlayer[id] !== undefined,
       );
-      if (!force && committedHumans.length < humanIds.length) return;
+      if (!force && committedHumans.length < aliveHumanIds.length) return;
 
       sync.revealRequestedForRound = pm.roundNumber;
       sync.expectedRevealIds = committedHumans;
 
-      // Host immediately registers its own verified reveal
       const myId = partyMyIdRef.current;
       if (
         myId &&
@@ -728,12 +752,12 @@ export function App() {
         sync.revealsByPlayer[myId] = sync.myCommit.pourUnits;
       }
 
-      const botIds = pm.players.filter((p) => p.isBot).map((p) => p.id);
+      const aliveBotIds = alive.filter((p) => p.isBot).map((p) => p.id);
       client.send({
         type: 'PARTY_REQUEST_REVEAL',
         matchId: pm.matchId,
         round: pm.roundNumber,
-        lockedIds: [...botIds, ...committedHumans],
+        lockedIds: [...aliveBotIds, ...committedHumans],
       });
 
       hostTryResolvePartyRound();
@@ -741,14 +765,43 @@ export function App() {
     [hostTryResolvePartyRound],
   );
 
+  const handleRunEliminationFinal = useCallback(() => {
+    const pm = partyMatchRef.current;
+    const client = partyClientRef.current;
+    if (
+      !pm ||
+      !client ||
+      partyRoleRef.current !== 'host' ||
+      !pm.pendingFinalShowdown
+    ) {
+      return;
+    }
+    const { nextState, record } = resolveEliminationFinal(pm);
+    setPartyMatch(nextState);
+    partyMatchRef.current = nextState;
+    setPartyRevealRecord(record);
+    setPartyRevealSettled(false);
+    setPartyViewMode('revealing');
+    soundEngine.playDividerLift();
+    if (record.isCloseCall) {
+      setTimeout(() => soundEngine.playCloseCallSlide(), 550);
+    }
+    client.send({
+      type: 'PARTY_RUN_FINAL',
+      matchId: pm.matchId,
+      nextState,
+      record,
+    });
+  }, []);
+
   const connectPartyRoom = useCallback(
-    (code: string, role: 'host' | 'guest') => {
+    (code: string, role: 'host' | 'guest', format: PartyFormat = 'race') => {
       partyClientRef.current?.destroy();
       roomClientRef.current?.destroy();
       roomClientRef.current = null;
 
       const clean = normalizeRoomCode(code);
-      setMode('party');
+      setMode(format);
       setPartyRole(role);
       partyRoleRef.current = role;
       setPartyRoomCode(clean);
@@ -756,11 +809,24 @@ export function App() {
       setPartyError(null);
       setPartyMatch(null);
       partyMatchRef.current = null;
+      setPartyRoundDeadline(null);
+      setPartyTimeLeft(null);
+
+      const initialSettings: PartySettings = {
+        ...partySettingsRef.current,
+        format,
+        visibility: visibilityRef.current,
+      };
+      setPartySettings(initialSettings);
+      partySettingsRef.current = initialSettings;
 
       try {
         const u = new URL(window.location.href);
         u.searchParams.delete('room');
-        u.searchParams.set('party', clean);
+        u.searchParams.delete('party');
+        u.searchParams.delete('race');
+        u.searchParams.delete('elim');
+        u.searchParams.set(format === 'elimination' ? 'elim' : 'race', clean);
         window.history.replaceState({}, '', u.toString());
       } catch {
         // ignore
@@ -782,15 +848,18 @@ export function App() {
               client.send({
                 type: 'PARTY_ROOM_FULL',
                 targetPlayerId: payload.playerId,
-                reason: 'This party match has already started.',
+                reason: 'This match has already started.',
               });
               return;
             }
-            if (current.length >= MAX_PARTY_PLAYERS) {
+            const maxSeats = getFormatPlayerLimits(
+              partySettingsRef.current.format,
+            ).max;
+            if (current.length >= maxSeats) {
               client.send({
                 type: 'PARTY_ROOM_FULL',
                 targetPlayerId: payload.playerId,
-                reason: `Party room is full (${MAX_PARTY_PLAYERS}/${MAX_PARTY_PLAYERS} players).`,
+                reason: `Room is full (${maxSeats}/${maxSeats} players).`,
               });
               return;
             }
@@ -819,6 +888,7 @@ export function App() {
             partyPlayersRef.current = payload.players;
             setPartySettings(payload.settings);
             partySettingsRef.current = payload.settings;
+            setMode(payload.settings.format);
             setVisibility(payload.settings.visibility);
             const me = payload.players.find((p) => p.id === client.senderId);
             if (me) {
@@ -861,15 +931,21 @@ export function App() {
               broadcastPartyRoster(nextList);
             }
           } else if (payload.type === 'PARTY_START_MATCH' && role === 'guest') {
-            startPartyRoundUI(payload.matchState, client.senderId);
+            startPartyRoundUI(
+              payload.matchState,
+              client.senderId,
+              payload.roundStartedAt,
+            );
           } else if (payload.type === 'PARTY_COMMIT' && role === 'host') {
             const pm = partyMatchRef.current;
             if (!pm || payload.matchId !== pm.matchId || payload.round !== pm.roundNumber) {
               return;
             }
+            if (isPlayerEliminated(pm, payload.playerId)) return;
             const sync = partyRoundSyncRef.current;
             sync.commitsByPlayer[payload.playerId] = payload.hash;
-            const botIds = pm.players.filter((p) => p.isBot).map((p) => p.id);
+            const alive = getAlivePartyPlayers(pm);
+            const botIds = alive.filter((p) => p.isBot).map((p) => p.id);
             const locked = [...botIds, ...Object.keys(sync.commitsByPlayer)];
             setPartyLockedIds(locked);
             client.send({
@@ -931,14 +1007,30 @@ export function App() {
             setPartyRevealRecord(payload.record);
             setPartyRevealSettled(false);
             setPartyViewMode('revealing');
+            setPartyRoundDeadline(null);
+            setPartyTimeLeft(null);
             soundEngine.playDividerLift();
             if (payload.record.isCloseCall) {
               setTimeout(() => soundEngine.playCloseCallSlide(), 520);
             }
+          } else if (payload.type === 'PARTY_RUN_FINAL' && role === 'guest') {
+            const pm = partyMatchRef.current;
+            if (!pm || payload.matchId !== pm.matchId) return;
+            setPartyMatch(payload.nextState);
+            partyMatchRef.current = payload.nextState;
+            setPartyRevealRecord(payload.record);
+            setPartyRevealSettled(false);
+            setPartyViewMode('revealing');
+            setPartyRoundDeadline(null);
+            setPartyTimeLeft(null);
+            soundEngine.playDividerLift();
+            if (payload.record.isCloseCall) {
+              setTimeout(() => soundEngine.playCloseCallSlide(), 550);
+            }
           } else if (payload.type === 'PARTY_NEXT_ROUND' && role === 'guest') {
             const pm = partyMatchRef.current;
             if (!pm || payload.matchId !== pm.matchId) return;
-            startPartyRoundUI(pm, client.senderId);
+            startPartyRoundUI(pm, client.senderId, payload.roundStartedAt);
           }
         },
       });
@@ -980,11 +1072,11 @@ export function App() {
     ],
   );
 
-  // Auto-join if ?party=CODE or ?room=CODE is present in URL on first load
+  // Auto-join if ?race=CODE, ?elim=CODE, ?party=CODE, or ?room=CODE is present on first load
   useEffect(() => {
-    const initialParty = readPartyCodeFromUrl();
+    const initialParty = readPartyInviteFromUrl();
     if (initialParty) {
-      connectPartyRoom(initialParty, 'guest');
+      connectPartyRoom(initialParty.code, 'guest', initialParty.format);
     } else {
       const initialCode = readRoomCodeFromUrl();
       if (initialCode) {
@@ -1017,7 +1109,7 @@ export function App() {
 
   // Keep Party visibility in sync with shared visibility toggle
   useEffect(() => {
-    if (mode === 'party' && partyRole === 'host' && !partyMatch) {
+    if ((mode === 'race' || mode === 'elimination') && partyRole === 'host' && !partyMatch) {
       const nextSettings: PartySettings = {
         ...partySettingsRef.current,
         visibility,
@@ -1047,9 +1139,13 @@ export function App() {
     setPartyTransportStatus('idle');
     setPartyError(null);
     setPartySummaryOpen(false);
+    setPartyRoundDeadline(null);
+    setPartyTimeLeft(null);
     try {
       const u = new URL(window.location.href);
       u.searchParams.delete('party');
+      u.searchParams.delete('race');
+      u.searchParams.delete('elim');
       window.history.replaceState({}, '', u.toString());
     } catch {
       // ignore
@@ -1100,10 +1196,10 @@ export function App() {
     }
   };
 
-  const handlePartyTargetWinsChange = (targetWins: 3 | 4 | 5) => {
+  const handlePartyTimerChange = (roundTimerSec: 0 | 30) => {
     const nextSettings: PartySettings = {
       ...partySettingsRef.current,
-      targetWins,
+      roundTimerSec,
     };
     setPartySettings(nextSettings);
     partySettingsRef.current = nextSettings;
@@ -1113,7 +1209,8 @@ export function App() {
   const handleAddPartyBot = () => {
     if (partyRoleRef.current !== 'host') return;
     const current = partyPlayersRef.current;
-    if (current.length >= MAX_PARTY_PLAYERS) return;
+    const maxSeats = getFormatPlayerLimits(partySettingsRef.current.format).max;
+    if (current.length >= maxSeats) return;
     const usedNames = new Set(current.map((p) => p.name));
     const botName =
       BOT_NAMES.find((n) => !usedNames.has(n)) ?? `Bot ${current.length + 1}`;
@@ -1137,6 +1234,32 @@ export function App() {
     broadcastPartyRoster(nextList);
   };
 
+  const handleFillPartyMinBots = () => {
+    if (partyRoleRef.current !== 'host') return;
+    const limits = getFormatPlayerLimits(partySettingsRef.current.format);
+    let nextList = [...partyPlayersRef.current];
+    while (nextList.length < limits.min) {
+      const usedNames = new Set(nextList.map((p) => p.name));
+      const botName =
+        BOT_NAMES.find((n) => !usedNames.has(n)) ?? `Bot ${nextList.length + 1}`;
+      const flavor = pickUnusedPartyFlavor(
+        FLAVOR_LIST[nextList.length % FLAVOR_LIST.length].id,
+        nextList,
+      );
+      nextList.push({
+        id: `bot_${Date.now().toString(36)}_${nextList.length}`,
+        name: botName,
+        flavor,
+        isHost: false,
+        isBot: true,
+        connected: true,
+      });
+    }
+    setPartyPlayers(nextList);
+    partyPlayersRef.current = nextList;
+    broadcastPartyRoster(nextList);
+  };
+
   const handleRemovePartyPlayer = (playerId: string) => {
     if (partyRoleRef.current !== 'host') return;
     const nextList = partyPlayersRef.current.filter((p) => p.id !== playerId);
@@ -1146,10 +1269,11 @@ export function App() {
   };
 
   const handleStartPartyMatch = () => {
+    if (partyRoleRef.current !== 'host' || !partyClientRef.current) return;
+    const limits = getFormatPlayerLimits(partySettingsRef.current.format);
     if (
-      partyRoleRef.current !== 'host' ||
-      !partyClientRef.current ||
-      partyPlayersRef.current.length < 2
+      partyPlayersRef.current.length < limits.min ||
+      partyPlayersRef.current.length > limits.max
     ) {
       return;
     }
@@ -1161,8 +1285,13 @@ export function App() {
         visibility: visibilityRef.current,
       },
     });
-    partyClientRef.current.send({ type: 'PARTY_START_MATCH', matchState: pm });
-    startPartyRoundUI(pm, partyMyIdRef.current);
+    const roundStartedAt = Date.now();
+    partyClientRef.current.send({
+      type: 'PARTY_START_MATCH',
+      matchState: pm,
+      roundStartedAt,
+    });
+    startPartyRoundUI(pm, partyMyIdRef.current, roundStartedAt);
   };
 
   const handlePartyLockIn = useCallback(async () => {
@@ -1170,6 +1299,7 @@ export function App() {
     const client = partyClientRef.current;
     const myId = partyMyIdRef.current;
     if (!pm || !client || !myId || partyViewMode !== 'pouring') return;
+    if (isPlayerEliminated(pm, myId)) return;
 
     isPouringRef.current = false;
     dumpingAllRef.current = false;
@@ -1198,7 +1328,8 @@ export function App() {
 
     if (partyRoleRef.current === 'host') {
       partyRoundSyncRef.current.commitsByPlayer[myId] = hash;
-      const botIds = pm.players.filter((p) => p.isBot).map((p) => p.id);
+      const alive = getAlivePartyPlayers(pm);
+      const botIds = alive.filter((p) => p.isBot).map((p) => p.id);
       const locked = [
         ...botIds,
         ...Object.keys(partyRoundSyncRef.current.commitsByPlayer),
@@ -1222,17 +1353,52 @@ export function App() {
     }
   }, [hostRequestPartyReveal, partyViewMode]);
 
+  // 30-second blind pour countdown timer + auto-lock on expiry
+  useEffect(() => {
+    if (!partyMatch || partyViewMode === 'revealing' || !partyRoundDeadline) {
+      return;
+    }
+    const tickTimer = () => {
+      const remSec = Math.max(
+        0,
+        Math.ceil((partyRoundDeadline - Date.now()) / 1000),
+      );
+      setPartyTimeLeft(remSec);
+      if (remSec <= 0) {
+        if (partyViewMode === 'pouring') {
+          void handlePartyLockIn();
+        }
+        if (partyRoleRef.current === 'host') {
+          window.setTimeout(() => {
+            hostRequestPartyReveal(true);
+          }, 1500);
+        }
+      }
+    };
+    tickTimer();
+    const id = window.setInterval(tickTimer, 250);
+    return () => window.clearInterval(id);
+  }, [
+    partyMatch,
+    partyViewMode,
+    partyRoundDeadline,
+    handlePartyLockIn,
+    hostRequestPartyReveal,
+  ]);
+
   const handlePartyNextRound = useCallback(() => {
     const pm = partyMatchRef.current;
     const client = partyClientRef.current;
     if (!pm || !client || partyRoleRef.current !== 'host') return;
-    if (pm.winnerIds.length > 0) return;
+    if (pm.winnerIds.length > 0 || pm.pendingFinalShowdown) return;
+    const roundStartedAt = Date.now();
     client.send({
       type: 'PARTY_NEXT_ROUND',
       matchId: pm.matchId,
       roundNumber: pm.roundNumber,
+      roundStartedAt,
     });
-    startPartyRoundUI(pm, partyMyIdRef.current);
+    startPartyRoundUI(pm, partyMyIdRef.current, roundStartedAt);
   }, [startPartyRoundUI]);
 
   const handlePartyRevealSettled = useCallback(() => {
@@ -1243,8 +1409,16 @@ export function App() {
     if (!pm || !rec) return;
     if (pm.winnerIds.length > 0) {
       soundEngine.playRoundResult('match_win');
-    } else if (rec.outcome === 'tie_push' || rec.outcome === 'zero_standoff') {
+    } else if (
+      rec.outcome === 'tie_push' ||
+      rec.outcome === 'zero_standoff' ||
+      rec.outcome === 'no_elimination_tie'
+    ) {
       soundEngine.playRoundResult('tie');
+    } else if (rec.outcome === 'eliminated') {
+      soundEngine.playRoundResult(
+        myId && rec.eliminatedIds.includes(myId) ? 'loss' : 'win',
+      );
     } else {
       soundEngine.playRoundResult(rec.winnerId === myId ? 'win' : 'loss');
     }
@@ -1786,21 +1960,29 @@ export function App() {
     }
     return partyMatch.scores;
   })();
+  const partyDisplayEliminatedIds = (() => {
+    if (!partyMatch) return [];
+    if (partyHideOutcome && partyRevealRecord) {
+      const newlyOut = new Set(partyRevealRecord.eliminatedIds);
+      return partyMatch.eliminatedIds.filter((id) => !newlyOut.has(id));
+    }
+    return partyMatch.eliminatedIds;
+  })();
   const partyDisplayRound =
     partyMatch && partyViewMode === 'revealing' && partyRevealRecord
       ? partyRevealRecord.roundNumber
       : partyMatch?.roundNumber ?? 1;
-  const partyDisplaySuddenDeath =
-    partyMatch && partyViewMode === 'revealing' && partyRevealRecord
-      ? partyRevealRecord.isSuddenDeath
-      : partyMatch
-        ? isPartySuddenDeath(partyMatch)
-        : false;
+  const partyDisplayIsFinal = Boolean(
+    partyViewMode === 'revealing' && partyRevealRecord?.isFinalBottleShowdown,
+  );
+  const partyAliveCount = partyMatch ? getAlivePartyPlayers(partyMatch).length : 0;
+  const partyMyEliminated = Boolean(
+    partyMatch && partyMyId && isPlayerEliminated(partyMatch, partyMyId),
+  );
   const partyMinPour =
     partyMatch && partyMyId ? getPartyMinPourTenths(partyMatch, partyMyId) : 0;
   const partyCanLockIn = glassTenths >= partyMinPour;
-  const partyIsGlassFull =
-    !partyDisplaySuddenDeath && glassTenths >= GLASS_CAPACITY_TENTHS;
+  const partyIsGlassFull = glassTenths >= GLASS_CAPACITY_TENTHS;
   const partyMyRevealEntry =
     partyViewMode === 'revealing' && partyRevealRecord && partyMyId
       ? partyRevealRecord.entries.find((e) => e.playerId === partyMyId)
@@ -1815,8 +1997,20 @@ export function App() {
             if (mode === 'online' && nextMode !== 'online' && roomCode) {
               handleLeaveRoom();
             }
-            if (mode === 'party' && nextMode !== 'party' && partyRoomCode) {
+            if (
+              (mode === 'race' || mode === 'elimination') &&
+              nextMode !== mode &&
+              partyRoomCode
+            ) {
               handleLeaveParty();
+            }
+            if (nextMode === 'race' || nextMode === 'elimination') {
+              const nextSettings: PartySettings = {
+                ...partySettingsRef.current,
+                format: nextMode,
+              };
+              setPartySettings(nextSettings);
+              partySettingsRef.current = nextSettings;
             }
             setMode(nextMode);
           }}
@@ -1859,11 +2053,14 @@ export function App() {
           partyError={partyError}
           onPartyNameChange={handlePartyNameChange}
           onPartyFlavorChange={handlePartyFlavorChange}
-          onPartyTargetWinsChange={handlePartyTargetWinsChange}
-          onCreateParty={() => connectPartyRoom(generateRoomCode(), 'host')}
-          onJoinParty={(code) => connectPartyRoom(code, 'guest')}
+          onPartyTimerChange={handlePartyTimerChange}
+          onCreateParty={(fmt) =>
+            connectPartyRoom(generateRoomCode(), 'host', fmt)
+          }
+          onJoinParty={(code, fmt) => connectPartyRoom(code, 'guest', fmt)}
           onLeaveParty={handleLeaveParty}
           onAddPartyBot={handleAddPartyBot}
+          onFillPartyMinBots={handleFillPartyMinBots}
           onRemovePartyPlayer={handleRemovePartyPlayer}
           onStartPartyMatch={handleStartPartyMatch}
         />
@@ -1873,10 +2070,13 @@ export function App() {
             match={partyMatch}
             myPlayerId={partyMyId ?? ''}
             displayScores={partyDisplayScores}
+            displayEliminatedIds={partyDisplayEliminatedIds}
+            displayEliminatedRound={partyMatch.eliminatedRound}
             displayRoundNumber={partyDisplayRound}
-            displaySuddenDeath={partyDisplaySuddenDeath}
+            displayIsFinal={partyDisplayIsFinal}
             lockedIds={partyLockedIds}
             showLockedStatus={partyViewMode !== 'revealing'}
+            timeLeftSec={partyTimeLeft}
             transportStatus={partyTransportStatus}
             muted={muted}
             onToggleMute={handleToggleMute}
@@ -1894,14 +2094,7 @@ export function App() {
               />
             ) : (
               <>
-                {partyDisplaySuddenDeath && (
-                  <div className="stage-banner danger">
-                    {bottleTenths <= 0
-                      ? '🔥 SUDDEN DEATH — BOTTLE EMPTY, READY FOR FINAL REVEAL!'
-                      : '🔥 SUDDEN DEATH — EMPTY YOUR ENTIRE BOTTLE BEHIND THE DIVIDER!'}
-                  </div>
-                )}
-                {!partyDisplaySuddenDeath && isPartyAntiStallActive(partyMatch) && (
+                {isPartyAntiStallActive(partyMatch) && (
                   <div className="stage-banner gold">
                     ANTI-STALL ACTIVE: AT LEAST 1 DRIP REQUIRED THIS ROUND
                   </div>
@@ -1913,23 +2106,26 @@ export function App() {
                   p1Flavor={partyMyPlayer?.flavor ?? partyMyFlavor}
                   p2Flavor="punch"
                   p1Name={partyMyPlayer?.name ?? 'You'}
-                  p2Name="Party"
+                  p2Name="Group"
                   visibility={partyMatch.settings.visibility}
-                  isSuddenDeath={partyDisplaySuddenDeath}
+                  isSuddenDeath={false}
                   activeGlassTenths={glassTenths}
                   activeBottleTenths={bottleTenths}
+                  bottleCapacityTenths={partyMatch.bottleCapacityTenths}
                   isPouring={isPouring}
                   flowIntensity={flowIntensity}
-                  opponentLocked={
-                    partyLockedIds.length >= partyMatch.players.length - 1
+                  opponentLocked={partyLockedIds.length >= partyAliveCount - 1}
+                  dividerBadgeTitle={`${partyLockedIds.length} / ${partyAliveCount} LOCKED IN`}
+                  dividerBadgeSubtitle={
+                    partyMatch.format === 'elimination'
+                      ? 'Lowest pour eliminated'
+                      : 'Highest pour wins 1 pt'
                   }
-                  dividerBadgeTitle={`${partyLockedIds.length} / ${partyMatch.players.length} LOCKED IN`}
-                  dividerBadgeSubtitle="Blind party round"
                   revealRecord={null}
                   dripPulseCount={dripPulseCount}
                   canPour={
                     partyViewMode === 'pouring' &&
-                    !partyDisplaySuddenDeath &&
+                    !partyMyEliminated &&
                     bottleTenths > 0 &&
                     !partyIsGlassFull
                   }
@@ -1947,21 +2143,27 @@ export function App() {
             glassTenths={glassTenths}
             bottleTenths={bottleTenths}
             isGlassFull={partyIsGlassFull}
-            isSuddenDeath={partyDisplaySuddenDeath}
+            isSuddenDeath={false}
             antiStallRequired={isPartyAntiStallActive(partyMatch)}
             canLockIn={partyCanLockIn}
             revealSettled={partyRevealSettled}
             waitingNextOnline={partyRole !== 'host'}
             waitingNextLabel="WAITING FOR HOST..."
-            waitingOpponentTitle={`LOCKED IN (${partyLockedIds.length} / ${partyMatch.players.length})`}
-            waitingOpponentSubtitle="All players will reveal simultaneously"
+            waitingOpponentTitle={`LOCKED IN (${partyLockedIds.length} / ${partyAliveCount})`}
+            waitingOpponentSubtitle="All screens will lift simultaneously"
             canForceReveal={
-              partyRole === 'host' &&
-              partyLockedIds.length < partyMatch.players.length
+              partyRole === 'host' && partyLockedIds.length < partyAliveCount
             }
             onForceReveal={() => hostRequestPartyReveal(true)}
             matchEnded={partyMatch.winnerIds.length > 0}
+            pendingFinalShowdown={partyMatch.pendingFinalShowdown}
+            onRunFinalShowdown={handleRunEliminationFinal}
+            isEliminatedSpectator={partyMyEliminated}
+            eliminatedRoundNum={
+              partyMyId ? partyMatch.eliminatedRound[partyMyId] : undefined
+            }
             showMeters={true}
+            bottleCapacityTenths={partyMatch.bottleCapacityTenths}
             meterBottleLabel="YOUR BOTTLE"
             meterGlassLabel="YOUR GLASS"
             meterBottleTenths={

@@ -1,24 +1,38 @@
 import mqtt, { type MqttClient } from 'mqtt';
 import { MQTT_BROKERS, normalizeRoomCode } from './network';
-import type { PartyWirePayload } from './partyTypes';
+import type { PartyFormat, PartyWirePayload } from './partyTypes';
 import type { TransportStatus } from './types';
 
-export function buildPartyInviteUrl(roomCode: string): string {
-  if (typeof window === 'undefined') return `?party=${roomCode}`;
+export function buildPartyInviteUrl(
+  roomCode: string,
+  format: PartyFormat = 'race',
+): string {
+  const param = format === 'elimination' ? 'elim' : 'race';
+  if (typeof window === 'undefined') return `?${param}=${roomCode}`;
   const url = new URL(window.location.href);
   url.search = '';
   url.hash = '';
-  url.searchParams.set('party', roomCode);
+  url.searchParams.set(param, roomCode);
   return url.toString();
 }
 
-export function readPartyCodeFromUrl(): string | null {
+export function readPartyInviteFromUrl(): {
+  code: string;
+  format: PartyFormat;
+} | null {
   if (typeof window === 'undefined') return null;
   const params = new URLSearchParams(window.location.search);
-  const raw = params.get('party');
-  if (!raw) return null;
-  const clean = normalizeRoomCode(raw);
-  return clean.length >= 4 ? clean : null;
+  const elim = params.get('elim');
+  if (elim) {
+    const clean = normalizeRoomCode(elim);
+    if (clean.length >= 4) return { code: clean, format: 'elimination' };
+  }
+  const race = params.get('race') ?? params.get('party');
+  if (race) {
+    const clean = normalizeRoomCode(race);
+    if (clean.length >= 4) return { code: clean, format: 'race' };
+  }
+  return null;
 }
 
 interface PartyEnvelope {

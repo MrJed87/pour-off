@@ -1,4 +1,13 @@
-import { Check, HelpCircle, Home, Users, Volume2, VolumeX } from 'lucide-react';
+import {
+  Check,
+  Clock,
+  HelpCircle,
+  Home,
+  Skull,
+  Users,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { FLAVORS, type TransportStatus } from '../engine/types';
 import type { PartyMatchState } from '../engine/partyTypes';
 
@@ -6,10 +15,13 @@ interface PartyHUDProps {
   match: PartyMatchState;
   myPlayerId: string;
   displayScores: Record<string, number>;
+  displayEliminatedIds: string[];
+  displayEliminatedRound: Record<string, number>;
   displayRoundNumber: number;
-  displaySuddenDeath: boolean;
+  displayIsFinal: boolean;
   lockedIds: string[];
   showLockedStatus: boolean;
+  timeLeftSec: number | null;
   transportStatus: TransportStatus;
   muted: boolean;
   onToggleMute: () => void;
@@ -21,10 +33,13 @@ export function PartyHUD({
   match,
   myPlayerId,
   displayScores,
+  displayEliminatedIds,
+  displayEliminatedRound,
   displayRoundNumber,
-  displaySuddenDeath,
+  displayIsFinal,
   lockedIds,
   showLockedStatus,
+  timeLeftSec,
   transportStatus,
   muted,
   onToggleMute,
@@ -32,35 +47,62 @@ export function PartyHUD({
   onExitToLobby,
 }: PartyHUDProps) {
   const lockedSet = new Set(lockedIds);
+  const elimSet = new Set(displayEliminatedIds);
+  const aliveCount = match.players.length - elimSet.size;
+
   const sortedPlayers = [...match.players].sort((a, b) => {
-    const diff = (displayScores[b.id] ?? 0) - (displayScores[a.id] ?? 0);
-    if (diff !== 0) return diff;
+    if (match.format === 'elimination') {
+      const aOut = elimSet.has(a.id);
+      const bOut = elimSet.has(b.id);
+      if (aOut !== bOut) return aOut ? 1 : -1;
+      if (aOut && bOut) {
+        return (displayEliminatedRound[b.id] ?? 0) - (displayEliminatedRound[a.id] ?? 0);
+      }
+    } else {
+      const diff = (displayScores[b.id] ?? 0) - (displayScores[a.id] ?? 0);
+      if (diff !== 0) return diff;
+    }
     if (a.id === myPlayerId) return -1;
     if (b.id === myPlayerId) return 1;
     return a.name.localeCompare(b.name);
   });
 
+  const roundLabel = displayIsFinal
+    ? 'THE FINAL · BOTTLE SHOWDOWN'
+    : match.format === 'elimination'
+      ? `ROUND ${displayRoundNumber} · ${aliveCount} ALIVE`
+      : `ROUND ${displayRoundNumber} · FIRST TO ${match.targetWins}`;
+
   return (
     <header className="party-hud">
       <div className="party-hud-top">
         <div className="party-hud-left">
-          <span className="tiny-badge" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <span
+            className="tiny-badge"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+          >
             <Users size={11} />
-            {match.players.length}P PARTY
+            {match.format === 'elimination'
+              ? `${match.players.length}P ELIM`
+              : `${match.players.length}P RACE`}
           </span>
           <span className="tiny-badge">
             {transportStatus === 'mqtt' ? '● ' : ''}
             {match.roomCode}
           </span>
-          <span className="tiny-badge party-vis-badge">
-            {match.settings.visibility === 'hidden' ? 'Hidden' : 'Visible'}
-          </span>
+          {timeLeftSec !== null && showLockedStatus && (
+            <span
+              className={`timer-pill ${timeLeftSec <= 5 ? 'danger' : timeLeftSec <= 10 ? 'warn' : ''}`}
+              data-testid="round-timer"
+            >
+              <Clock size={11} />
+              <span>{timeLeftSec}s</span>
+            </span>
+          )}
         </div>
 
-        <div className={`round-pill ${displaySuddenDeath ? 'sudden-death' : ''}`}>
-          {displaySuddenDeath
-            ? `ROUND ${displayRoundNumber} · SUDDEN DEATH`
-            : `ROUND ${displayRoundNumber} · FIRST TO ${match.settings.targetWins}`}
+        <div className={`round-pill ${displayIsFinal ? 'sudden-death' : ''}`}>
+          {roundLabel}
         </div>
 
         <div className="party-hud-right">
@@ -94,21 +136,23 @@ export function PartyHUD({
         </div>
       </div>
 
-      {/* Live Sorted Leaderboard Strip */}
+      {/* Live Sorted Leaderboard / Survival Strip */}
       <div
         className="party-leaderboard-strip"
         data-testid="party-leaderboard"
-        aria-label="Party leaderboard"
+        aria-label="Party standings"
       >
         {sortedPlayers.map((p) => {
           const fl = FLAVORS[p.flavor];
           const sc = displayScores[p.id] ?? 0;
           const isMe = p.id === myPlayerId;
-          const isLocked = showLockedStatus && lockedSet.has(p.id);
+          const isOut = elimSet.has(p.id);
+          const isLocked = showLockedStatus && !isOut && lockedSet.has(p.id);
+
           return (
             <div
               key={p.id}
-              className={`party-chip ${isMe ? 'me' : ''} ${isLocked ? 'locked' : ''}`}
+              className={`party-chip ${isMe ? 'me' : ''} ${isLocked ? 'locked' : ''} ${isOut ? 'eliminated' : ''}`}
               style={{ '--chip-color': fl.primary } as React.CSSProperties}
             >
               <span className="mini-swatch" style={{ background: fl.primary }} />
@@ -116,9 +160,19 @@ export function PartyHUD({
                 {p.name}
                 {isMe ? ' (You)' : ''}
               </span>
-              <span className="party-chip-score">
-                {sc}/{match.settings.targetWins}
-              </span>
+              {match.format === 'elimination' ? (
+                isOut ? (
+                  <span className="party-chip-out" title="Eliminated">
+                    <Skull size={10} /> R{displayEliminatedRound[p.id] ?? ''}
+                  </span>
+                ) : (
+                  <span className="party-chip-alive">ALIVE</span>
+                )
+              ) : (
+                <span className="party-chip-score">
+                  {sc}/{match.targetWins}
+                </span>
+              )}
               {isLocked && (
                 <span className="party-chip-lock" title="Locked in">
                   <Check size={11} strokeWidth={3} />

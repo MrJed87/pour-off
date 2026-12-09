@@ -96,18 +96,34 @@ export function RulesDialog({ open, onClose }: RulesDialogProps) {
           </li>
         </ul>
 
-        <h2>Party Mode (2–10 Players)</h2>
+        <h2>Multi-Player Formats (3–10 Players)</h2>
+        <p style={{ margin: 0 }}>
+          Every format uses the same <strong>300 mL capped glass</strong> and a{' '}
+          <strong>30-second simultaneous blind pour timer</strong> (auto-locks
+          your glass at 0s so nobody stalls):
+        </p>
         <ul>
           <li>
-            <strong>Everyone Pours At Once:</strong> Up to{' '}
-            <strong>10 players</strong> join one room via shareable link or code
-            (Host can also add AI bots to fill seats).
+            <strong>3 Players — Race:</strong> <strong>480 mL</strong> bottle ·{' '}
+            <strong>First to 4 wins</strong> (max 10 rounds).
           </li>
           <li>
-            <strong>Highest Pour Takes the Point:</strong> Each round reveals
-            all glasses simultaneously. The single strictly highest pour wins 1
-            point toward the room target (First to 3, 4, or 5); an exact 0.1 mL
-            tie for 1st is a Push with all liquid spent.
+            <strong>4–5 Players — Race:</strong> <strong>360 mL</strong> bottle ·{' '}
+            <strong>First to 3 wins</strong> (max 9–11 rounds). Single highest
+            pour scores 1 pt; exact 0.1 mL top ties score 0 pts (liquid spent).
+            If all bottles run dry, highest points wins.
+          </li>
+          <li>
+            <strong>6–10 Players — Elimination:</strong> Full{' '}
+            <strong>600 mL</strong> bottle · <strong>Last player standing</strong>{' '}
+            (5–9 rounds). The single lowest pour (or ALL players tied for
+            lowest) is eliminated each round. If a tie would eliminate everyone,
+            nobody is eliminated. Eliminated players spectate live.
+          </li>
+          <li>
+            <strong>The Elimination Final (2 Remaining):</strong> No last pour!
+            Both finalists place their bottles side-by-side and whoever has more
+            liquid left wins immediately (no 300 mL cap; equal = draw).
           </li>
         </ul>
 

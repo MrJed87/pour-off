@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { Home, RotateCcw, Trophy } from 'lucide-react';
-import { BOTTLE_CAPACITY_TENTHS, formatMl } from '../engine/rules';
+import { formatMl } from '../engine/rules';
 import { FLAVORS } from '../engine/types';
 import type { PartyMatchState } from '../engine/partyTypes';
 import {
@@ -50,6 +50,17 @@ export function PartySummaryModal({
   if (!match) return null;
 
   const standings = [...match.players].sort((a, b) => {
+    const aWin = match.winnerIds.includes(a.id);
+    const bWin = match.winnerIds.includes(b.id);
+    if (aWin !== bWin) return aWin ? -1 : 1;
+
+    if (match.format === 'elimination') {
+      const aRound = match.eliminatedRound[a.id] ?? 999;
+      const bRound = match.eliminatedRound[b.id] ?? 999;
+      if (aRound !== bRound) return bRound - aRound;
+      return (match.remaining[b.id] ?? 0) - (match.remaining[a.id] ?? 0);
+    }
+
     const scoreDiff = (match.scores[b.id] ?? 0) - (match.scores[a.id] ?? 0);
     if (scoreDiff !== 0) return scoreDiff;
     return (match.remaining[b.id] ?? 0) - (match.remaining[a.id] ?? 0);
@@ -61,10 +72,14 @@ export function PartySummaryModal({
 
   const heading =
     match.winnerIds.length === 1 && match.winnerIds[0] === myPlayerId
-      ? 'YOU WIN THE PARTY!'
+      ? match.format === 'elimination'
+        ? 'LAST PLAYER STANDING!'
+        : 'YOU WIN THE RACE!'
       : match.winnerIds.length === 1
         ? `${winnerNames.toUpperCase()} WINS!`
-        : 'PARTY DEADLOCK DRAW!';
+        : 'OFFICIAL DRAW!';
+
+  const capMl = Math.round(match.bottleCapacityTenths / 10);
 
   return (
     <dialog
@@ -88,8 +103,10 @@ export function PartySummaryModal({
             {match.winnerReason}
           </p>
           <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: '#94a3b8' }}>
-            {match.players.length} Players · {match.history.length} Rounds · First to{' '}
-            {match.settings.targetWins}
+            {match.players.length} Players · {capMl} mL Bottles ·{' '}
+            {match.format === 'elimination'
+              ? 'Elimination'
+              : `Race · First to ${match.targetWins}`}
           </p>
         </div>
 
@@ -99,7 +116,7 @@ export function PartySummaryModal({
               <tr>
                 <th>#</th>
                 <th style={{ textAlign: 'left' }}>Player</th>
-                <th>Wins</th>
+                <th>{match.format === 'elimination' ? 'Status' : 'Wins'}</th>
                 <th>Spent</th>
                 <th>Left</th>
               </tr>
@@ -108,8 +125,9 @@ export function PartySummaryModal({
               {standings.map((p, idx) => {
                 const fl = FLAVORS[p.flavor];
                 const rem = match.remaining[p.id] ?? 0;
-                const spent = BOTTLE_CAPACITY_TENTHS - rem;
+                const spent = Math.max(0, match.bottleCapacityTenths - rem);
                 const isChamp = match.winnerIds.includes(p.id);
+                const outRnd = match.eliminatedRound[p.id];
                 return (
                   <tr
                     key={p.id}
@@ -140,7 +158,13 @@ export function PartySummaryModal({
                       </span>
                     </td>
                     <td style={{ color: fl.primary, fontWeight: 700 }}>
-                      {match.scores[p.id] ?? 0}
+                      {match.format === 'elimination'
+                        ? isChamp
+                          ? 'WIN'
+                          : outRnd
+                            ? `Out R${outRnd}`
+                            : 'Finalist'
+                        : match.scores[p.id] ?? 0}
                     </td>
                     <td>{formatMl(spent)}</td>
                     <td>{formatMl(rem)}</td>

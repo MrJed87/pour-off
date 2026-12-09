@@ -142,6 +142,42 @@
   gap: 6px;
 }
 
+.mode-tabs.five {
+  grid-template-columns: repeat(5, 1fr);
+  gap: 4px;
+}
+
+.mode-tabs.five .mode-tab {
+  padding: 8px 3px;
+  font-size: 0.76rem;
+}
+
+.mode-tabs.five .mode-tab small {
+  font-size: 0.62rem;
+}
+
+.format-spec-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(251, 191, 36, 0.08);
+  border: 1px solid rgba(251, 191, 36, 0.3);
+}
+
+.format-spec-banner strong {
+  font-family: var(--font-display);
+  font-size: 0.92rem;
+  letter-spacing: 0.06em;
+  color: #fde68a;
+}
+
+.format-spec-banner span {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+}
+
 .mode-tab {
   display: flex;
   flex-direction: column;
@@ -1037,6 +1073,141 @@
   border-radius: 50%;
   background: rgba(34, 197, 94, 0.22);
   color: #86efac;
+}
+
+.party-chip.eliminated {
+  opacity: 0.48;
+  border-color: rgba(255, 59, 92, 0.28);
+}
+
+.party-chip.eliminated .party-chip-name {
+  text-decoration: line-through;
+}
+
+.party-chip-out {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  font-weight: 700;
+  color: #fda4af;
+}
+
+.party-chip-alive {
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  font-weight: 700;
+  color: #86efac;
+}
+
+.timer-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  background: rgba(0, 210, 255, 0.14);
+  border: 1px solid rgba(0, 210, 255, 0.4);
+  color: #a8f0ff;
+}
+
+.timer-pill.warn {
+  background: rgba(251, 191, 36, 0.18);
+  border-color: rgba(251, 191, 36, 0.6);
+  color: #fde68a;
+}
+
+.timer-pill.danger {
+  background: rgba(255, 59, 92, 0.22);
+  border-color: rgba(255, 59, 92, 0.75);
+  color: #fecdd3;
+}
+
+.party-glass-card.knocked-out {
+  border-color: rgba(255, 59, 92, 0.85);
+  background: rgba(255, 59, 92, 0.12);
+  box-shadow: 0 0 22px rgba(255, 59, 92, 0.28);
+}
+
+.rank-badge.out {
+  background: rgba(255, 59, 92, 0.28);
+  color: #fecdd3;
+}
+
+.rank-badge.safe {
+  background: rgba(34, 197, 94, 0.18);
+  color: #86efac;
+}
+
+/* Elimination Final: Side-by-side 600 mL Bottle Showdown */
+.final-bottles-arena {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: clamp(20px, 6vw, 64px);
+  width: 100%;
+  max-width: 560px;
+}
+
+.final-bottle-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 18px;
+  border-radius: 18px;
+  background: rgba(19, 24, 35, 0.82);
+  border: 1px solid var(--border-strong);
+  min-width: 148px;
+}
+
+.final-bottle-card.winner {
+  border-color: rgba(251, 191, 36, 0.9);
+  box-shadow: 0 0 36px var(--g-glow);
+  background: rgba(251, 191, 36, 0.08);
+}
+
+.final-bottle-shell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.final-bottle-cap {
+  width: 30px;
+  height: 12px;
+  border-radius: 4px 4px 1px 1px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+}
+
+.final-bottle-neck {
+  width: 34px;
+  height: 16px;
+  background: rgba(226, 232, 240, 0.12);
+  border-left: 1.5px solid rgba(226, 232, 240, 0.45);
+  border-right: 1.5px solid rgba(226, 232, 240, 0.45);
+}
+
+.final-bottle-body {
+  position: relative;
+  width: 84px;
+  height: 186px;
+  border-radius: 18px 18px 12px 12px;
+  border: 1.8px solid rgba(226, 232, 240, 0.5);
+  background: linear-gradient(
+    90deg,
+    rgba(226, 232, 240, 0.14) 0%,
+    rgba(255, 255, 255, 0.03) 30%,
+    rgba(255, 255, 255, 0.02) 75%,
+    rgba(226, 232, 240, 0.12) 100%
+  );
+  overflow: hidden;
+  display: flex;
+  align-items: flex-end;
 }
 
 .party-reveal-stage {

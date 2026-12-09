@@ -30,6 +30,11 @@ interface ActionBarProps {
   meterGlassLabel: string;
   meterBottleTenths: number;
   meterGlassTenths: number;
+  bottleCapacityTenths?: number;
+  isEliminatedSpectator?: boolean;
+  eliminatedRoundNum?: number;
+  pendingFinalShowdown?: boolean;
+  onRunFinalShowdown?: () => void;
   onPourStart: () => void;
   onPourEnd: () => void;
   onDrip: () => void;
@@ -62,6 +67,11 @@ export function ActionBar({
   meterGlassLabel,
   meterBottleTenths,
   meterGlassTenths,
+  bottleCapacityTenths = BOTTLE_CAPACITY_TENTHS,
+  isEliminatedSpectator = false,
+  eliminatedRoundNum,
+  pendingFinalShowdown = false,
+  onRunFinalShowdown,
   onPourStart,
   onPourEnd,
   onDrip,
@@ -98,11 +108,12 @@ export function ActionBar({
   };
 
   const renderMeters = () => {
-    if (!showMeters) return null;
+    if (!showMeters || isEliminatedSpectator) return null;
     const bottlePct = Math.max(
       0,
-      Math.min(100, (meterBottleTenths / BOTTLE_CAPACITY_TENTHS) * 100),
+      Math.min(100, (meterBottleTenths / bottleCapacityTenths) * 100),
     );
+    const bottleCapMl = Math.round(bottleCapacityTenths / 10);
     const glassCap = isSuddenDeath
       ? Math.max(GLASS_CAPACITY_TENTHS, meterGlassTenths)
       : GLASS_CAPACITY_TENTHS;
@@ -118,10 +129,10 @@ export function ActionBar({
           <div className="meter-top">
             <span className="meter-label">{meterBottleLabel}</span>
             <span
-              className={`meter-value ${meterBottleTenths <= 0 ? 'empty' : meterBottleTenths < 1200 ? 'low' : ''}`}
+              className={`meter-value ${meterBottleTenths <= 0 ? 'empty' : meterBottleTenths < bottleCapacityTenths * 0.2 ? 'low' : ''}`}
             >
               {formatMl(meterBottleTenths)}{' '}
-              <small>/ 600 mL</small>
+              <small>/ {bottleCapMl} mL</small>
             </span>
           </div>
           <div className="meter-track" aria-hidden="true">
@@ -163,6 +174,42 @@ export function ActionBar({
       </div>
     );
   };
+
+  if (mode !== 'revealing' && isEliminatedSpectator) {
+    return (
+      <div className="action-bar">
+        <div
+          className={`action-row ${canForceReveal ? 'party-wait-row' : 'single'}`}
+        >
+          <button
+            type="button"
+            className="lock-btn concede"
+            disabled
+            data-testid="spectator-banner"
+          >
+            <span>
+              ELIMINATED{eliminatedRoundNum ? ` IN ROUND ${eliminatedRoundNum}` : ''} · SPECTATING
+            </span>
+            <small>
+              {waitingOpponentTitle ?? 'Watching remaining players pour...'}
+            </small>
+          </button>
+          {canForceReveal && onForceReveal && (
+            <button
+              type="button"
+              className="secondary-btn"
+              onClick={onForceReveal}
+            >
+              FORCE REVEAL
+            </button>
+          )}
+        </div>
+        <div className="action-hint">
+          You&apos;re out of the pouring, but you can watch every reveal and The Final live!
+        </div>
+      </div>
+    );
+  }
 
   if (mode === 'waiting_opponent') {
     return (
@@ -213,6 +260,23 @@ export function ActionBar({
               <span>VIEW MATCH BREAKDOWN</span>
               <ArrowRight size={20} />
             </button>
+          ) : pendingFinalShowdown ? (
+            <button
+              type="button"
+              className="primary-btn"
+              disabled={!revealSettled || waitingNextOnline}
+              onClick={onRunFinalShowdown}
+              style={{
+                background: 'linear-gradient(135deg, #ff3b5c 0%, #fbbf24 100%)',
+              }}
+            >
+              <Flame size={19} />
+              <span>
+                {waitingNextOnline
+                  ? 'HOST ENTERING THE FINAL...'
+                  : 'ENTER THE FINAL — COMPARE BOTTLES'}
+              </span>
+            </button>
           ) : (
             <button
               type="button"
@@ -231,9 +295,11 @@ export function ActionBar({
         </div>
         <div className="action-hint">
           {revealSettled
-            ? waitingNextOnline
-              ? 'Host controls when the next round starts.'
-              : 'Press Enter or click above to continue.'
+            ? pendingFinalShowdown
+              ? '2 players left! No last pour — bottles will be compared side by side.'
+              : waitingNextOnline
+                ? 'Host controls when the next round starts.'
+                : 'Press Enter or click above to continue.'
             : 'Lifting the divider...'}
         </div>
       </div>
@@ -343,7 +409,7 @@ export function ActionBar({
         </button>
       </div>
       <div className="action-hint">
-        600 mL bottle · 300 mL glass cap (no overflow). Pause anytime to top up — never pour back.
+        {Math.round(bottleCapacityTenths / 10)} mL bottle · 300 mL glass cap (no overflow). Pause anytime to top up — never pour back.
       </div>
     </div>
   );

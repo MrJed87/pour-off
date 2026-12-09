@@ -1,6 +1,13 @@
 import type { BottleVisibility, FlavorId } from './types';
 
-export const MAX_PARTY_PLAYERS = 10;
+export type PartyFormat = 'race' | 'elimination';
+
+export const RACE_MIN_PLAYERS = 3;
+export const RACE_MAX_PLAYERS = 5;
+export const ELIM_MIN_PLAYERS = 6;
+export const ELIM_MAX_PLAYERS = 10;
+export const MAX_PARTY_PLAYERS = ELIM_MAX_PLAYERS;
+export const DEFAULT_ROUND_TIMER_SEC = 30;
 
 export interface PartyPlayer {
   id: string;
@@ -12,8 +19,9 @@ export interface PartyPlayer {
 }
 
 export interface PartySettings {
-  targetWins: 3 | 4 | 5;
+  format: PartyFormat;
   visibility: BottleVisibility;
+  roundTimerSec: 0 | 30;
 }
 
 export interface PartyPlayerRoundEntry {
@@ -23,7 +31,13 @@ export interface PartyPlayerRoundEntry {
   rank: number; // 1 = highest pour (ties share rank)
 }
 
-export type PartyRoundOutcome = 'winner' | 'tie_push' | 'zero_standoff';
+export type PartyRoundOutcome =
+  | 'winner'
+  | 'tie_push'
+  | 'zero_standoff'
+  | 'eliminated'
+  | 'no_elimination_tie'
+  | 'final_bottle_showdown';
 
 export interface PartyRoundRecord {
   roundNumber: number;
@@ -31,8 +45,11 @@ export interface PartyRoundRecord {
   outcome: PartyRoundOutcome;
   winnerId: string | null;
   tiedLeaderIds: string[];
+  eliminatedIds: string[];
   isCloseCall: boolean;
   isSuddenDeath: boolean;
+  isFinalBottleShowdown: boolean;
+  finalBottles?: Array<{ playerId: string; remaining: number }>;
   marginTenths: number;
   scoresAfter: Record<string, number>;
 }
@@ -40,11 +57,17 @@ export interface PartyRoundRecord {
 export interface PartyMatchState {
   matchId: string;
   roomCode: string;
+  format: PartyFormat;
   settings: PartySettings;
+  bottleCapacityTenths: number;
+  targetWins: number | null; // 4 for 3P Race, 3 for 4-5P Race, null for Elimination
   players: PartyPlayer[];
   roundNumber: number;
   scores: Record<string, number>;
   remaining: Record<string, number>;
+  eliminatedIds: string[];
+  eliminatedRound: Record<string, number>;
+  pendingFinalShowdown: boolean;
   consecutiveZeroStandoffs: number;
   history: PartyRoundRecord[];
   winnerIds: string[];
@@ -80,6 +103,7 @@ export type PartyWirePayload =
   | {
       type: 'PARTY_START_MATCH';
       matchState: PartyMatchState;
+      roundStartedAt?: number;
     }
   | {
       type: 'PARTY_COMMIT';
@@ -116,9 +140,16 @@ export type PartyWirePayload =
       record: PartyRoundRecord;
     }
   | {
+      type: 'PARTY_RUN_FINAL';
+      matchId: string;
+      nextState: PartyMatchState;
+      record: PartyRoundRecord;
+    }
+  | {
       type: 'PARTY_NEXT_ROUND';
       matchId: string;
       roundNumber: number;
+      roundStartedAt?: number;
     }
   | {
       type: 'PARTY_LEAVE';

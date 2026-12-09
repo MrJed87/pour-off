@@ -115,7 +115,7 @@ export const FLAVORS: Record<FlavorId, FlavorDef> = {
 
 export const FLAVOR_LIST: FlavorDef[] = Object.values(FLAVORS);
 
-export type GameMode = 'ai' | 'local' | 'online' | 'party';
+export type GameMode = 'ai' | 'local' | 'online' | 'race' | 'elimination';
 export type BottleVisibility = 'hidden' | 'visible';
 export type AIDifficulty = 'rookie' | 'tactician' | 'shark';
 export type PlayerSlot = 'p1' | 'p2';

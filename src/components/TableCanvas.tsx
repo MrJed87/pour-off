@@ -26,6 +26,8 @@ export interface TableCanvasProps {
   activeGlassTenths: number;
   /** Current active player's bottle remaining in tenths of mL */
   activeBottleTenths: number;
+  /** Bottle max capacity in tenths of mL (6000 standard/elim, 4800 3P race, 3600 4-5P race) */
+  bottleCapacityTenths?: number;
   /** Whether the user is actively holding pour right now */
   isPouring: boolean;
   /** Flow intensity 0..1 */
@@ -682,7 +684,8 @@ export function TableCanvas(props: TableCanvasProps) {
         const by = bottleRestY + (bottlePourY - bottleRestY) * st.tilt;
         const tiltRad = st.tilt * 1.72; // ~98 degrees
 
-        const bottleFill = p.activeBottleTenths / BOTTLE_CAPACITY_TENTHS;
+        const bottleCap = p.bottleCapacityTenths ?? BOTTLE_CAPACITY_TENTHS;
+        const bottleFill = p.activeBottleTenths / bottleCap;
         const { spoutX, spoutY } = drawBottle(
           bx,
           by,

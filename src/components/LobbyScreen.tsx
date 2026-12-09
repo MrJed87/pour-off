@@ -2,7 +2,9 @@ import { useState } from 'react';
 import {
   Bot,
   Check,
+  Clock,
   Copy,
+  Flame,
   HelpCircle,
   Play,
   Plus,
@@ -25,9 +27,13 @@ import {
 import { buildRoomInviteUrl, normalizeRoomCode } from '../engine/network';
 import { buildPartyInviteUrl } from '../engine/partyNetwork';
 import {
-  MAX_PARTY_PLAYERS,
-  type PartyPlayer,
-  type PartySettings,
+  getFormatPlayerLimits,
+  getRaceConfigForPlayerCount,
+} from '../engine/partyRules';
+import type {
+  PartyFormat,
+  PartyPlayer,
+  PartySettings,
 } from '../engine/partyTypes';
 
 interface LobbyScreenProps {
@@ -56,7 +62,7 @@ interface LobbyScreenProps {
   onLeaveRoom: () => void;
   onStartOnlineMatch: () => void;
 
-  // Party Mode (2-10 players) state
+  // Party (Race 3-5P & Elimination 6-10P) state
   partyRole: 'host' | 'guest' | null;
   partyRoomCode: string | null;
   partyTransportStatus: TransportStatus;
@@ -68,11 +74,12 @@ interface LobbyScreenProps {
   partyError: string | null;
   onPartyNameChange: (name: string) => void;
   onPartyFlavorChange: (flavor: FlavorId) => void;
-  onPartyTargetWinsChange: (wins: 3 | 4 | 5) => void;
-  onCreateParty: () => void;
-  onJoinParty: (code: string) => void;
+  onPartyTimerChange: (sec: 0 | 30) => void;
+  onCreateParty: (format: PartyFormat) => void;
+  onJoinParty: (code: string, format: PartyFormat) => void;
   onLeaveParty: () => void;
   onAddPartyBot: () => void;
+  onFillPartyMinBots: () => void;
   onRemovePartyPlayer: (playerId: string) => void;
   onStartPartyMatch: () => void;
 }
@@ -111,17 +118,26 @@ export function LobbyScreen({
   partyError,
   onPartyNameChange,
   onPartyFlavorChange,
-  onPartyTargetWinsChange,
+  onPartyTimerChange,
   onCreateParty,
   onJoinParty,
   onLeaveParty,
   onAddPartyBot,
+  onFillPartyMinBots,
   onRemovePartyPlayer,
   onStartPartyMatch,
 }: LobbyScreenProps) {
   const [joinInput, setJoinInput] = useState('');
   const [partyJoinInput, setPartyJoinInput] = useState('');
   const [copied, setCopied] = useState(false);
+
+  const isPartyMode = mode === 'race' || mode === 'elimination';
+  const activeFormat: PartyFormat =
+    partyRoomCode ? partySettings.format : mode === 'elimination' ? 'elimination' : 'race';
+  const limits = getFormatPlayerLimits(activeFormat);
+  const racePreview = getRaceConfigForPlayerCount(
+    Math.max(3, Math.min(5, partyPlayers.length || 3)),
+  );
 
   const handleCopyInvite = async (url: string) => {
     try {
@@ -158,15 +174,14 @@ export function LobbyScreen({
     );
   };
 
-  const myFlavor =
-    mode === 'party'
-      ? partyMyFlavor
-      : onlineRole === 'guest'
-        ? p2Flavor
-        : p1Flavor;
+  const myFlavor = isPartyMode
+    ? partyMyFlavor
+    : onlineRole === 'guest'
+      ? p2Flavor
+      : p1Flavor;
   const rivalFlavor = onlineRole === 'guest' ? p1Flavor : p2Flavor;
   const handleMyFlavor = (f: FlavorId) => {
-    if (mode === 'party') {
+    if (isPartyMode) {
       onPartyFlavorChange(f);
     } else if (onlineRole === 'guest') {
       onP2FlavorChange(f);
@@ -184,7 +199,7 @@ export function LobbyScreen({
       <div className="lobby-card">
         <div className="lobby-header">
           <div className="brand-lockup">
-            <span className="brand-eyebrow">BLIND POUR · FIRST TO 5</span>
+            <span className="brand-eyebrow">BLIND POUR · 2 TO 10 PLAYERS</span>
             <h1 className="brand-title">POUR OFF</h1>
             <p className="brand-tagline">
               One bottle. Zero refills. Outpour your rivals behind the divider.
@@ -207,8 +222,8 @@ export function LobbyScreen({
           </div>
         </div>
 
-        {/* 4-Mode Selector */}
-        <div className="mode-tabs four" role="tablist" aria-label="Game mode">
+        {/* 5-Mode Selector */}
+        <div className="mode-tabs five" role="tablist" aria-label="Game mode">
           <button
             type="button"
             role="tab"
@@ -216,20 +231,31 @@ export function LobbyScreen({
             className={`mode-tab ${mode === 'online' ? 'active' : ''}`}
             onClick={() => onModeChange('online')}
           >
-            <Wifi size={17} />
-            <span>Online</span>
-            <small>1v1 Link</small>
+            <Wifi size={16} />
+            <span>1v1</span>
+            <small>2P Link</small>
           </button>
           <button
             type="button"
             role="tab"
-            aria-selected={mode === 'party'}
-            className={`mode-tab ${mode === 'party' ? 'active' : ''}`}
-            onClick={() => onModeChange('party')}
+            aria-selected={mode === 'race'}
+            className={`mode-tab ${mode === 'race' ? 'active' : ''}`}
+            onClick={() => onModeChange('race')}
           >
-            <Sparkles size={17} />
-            <span>Party</span>
-            <small>Up to 10</small>
+            <Sparkles size={16} />
+            <span>Race</span>
+            <small>3–5P</small>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'elimination'}
+            className={`mode-tab ${mode === 'elimination' ? 'active' : ''}`}
+            onClick={() => onModeChange('elimination')}
+          >
+            <Flame size={16} />
+            <span>Elim</span>
+            <small>6–10P</small>
           </button>
           <button
             type="button"
@@ -238,9 +264,9 @@ export function LobbyScreen({
             className={`mode-tab ${mode === 'ai' ? 'active' : ''}`}
             onClick={() => onModeChange('ai')}
           >
-            <Bot size={17} />
+            <Bot size={16} />
             <span>vs. AI</span>
-            <small>Solo Duel</small>
+            <small>Solo</small>
           </button>
           <button
             type="button"
@@ -249,9 +275,9 @@ export function LobbyScreen({
             className={`mode-tab ${mode === 'local' ? 'active' : ''}`}
             onClick={() => onModeChange('local')}
           >
-            <Users size={17} />
+            <Users size={16} />
             <span>Pass</span>
-            <small>1 Device</small>
+            <small>Local</small>
           </button>
         </div>
 
@@ -267,7 +293,7 @@ export function LobbyScreen({
                     onClick={onCreateRoom}
                   >
                     <Wifi size={19} />
-                    <span>CREATE ONLINE ROOM</span>
+                    <span>CREATE 1V1 ROOM</span>
                   </button>
                   <div className="join-row">
                     <input
@@ -366,9 +392,30 @@ export function LobbyScreen({
             </div>
           )}
 
-          {/* PARTY MODE (2–10 PLAYERS) BOX */}
-          {mode === 'party' && (
+          {/* RACE (3–5P) & ELIMINATION (6–10P) BOX */}
+          {isPartyMode && (
             <div className="online-box" data-testid="party-lobby-box">
+              {/* Auto-Balanced Format Summary Banner */}
+              <div className="format-spec-banner" data-testid="format-spec-banner">
+                {activeFormat === 'race' ? (
+                  <>
+                    <strong>RACE FORMAT (3–5 PLAYERS)</strong>
+                    <span>
+                      {partyPlayers.length >= 3
+                        ? `${partyPlayers.length}P auto-scaled: ${Math.round(racePreview.bottleCapacityTenths / 10)} mL bottle · First to ${racePreview.targetWins} wins`
+                        : '3P: 480 mL / First to 4 · 4–5P: 360 mL / First to 3'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <strong>ELIMINATION FORMAT (6–10 PLAYERS)</strong>
+                    <span>
+                      600 mL bottle · Lowest pour eliminated each round · 2-Bottle Final
+                    </span>
+                  </>
+                )}
+              </div>
+
               <div>
                 <div className="field-label" style={{ marginBottom: 4 }}>
                   <span>Your Display Name</span>
@@ -395,25 +442,33 @@ export function LobbyScreen({
                   <button
                     type="button"
                     className="primary-btn"
-                    onClick={onCreateParty}
+                    onClick={() => onCreateParty(activeFormat)}
                   >
-                    <Sparkles size={19} />
-                    <span>CREATE PARTY ROOM (UP TO 10)</span>
+                    {activeFormat === 'elimination' ? (
+                      <Flame size={19} />
+                    ) : (
+                      <Sparkles size={19} />
+                    )}
+                    <span>
+                      {activeFormat === 'elimination'
+                        ? 'CREATE ELIMINATION ROOM (6–10P)'
+                        : 'CREATE RACE ROOM (3–5P)'}
+                    </span>
                   </button>
                   <div className="join-row">
                     <input
                       type="text"
                       className="code-input"
-                      placeholder="PARTY CODE"
+                      placeholder="ROOM CODE"
                       value={partyJoinInput}
                       maxLength={8}
-                      aria-label="Party room code"
+                      aria-label="Group room code"
                       onChange={(e) =>
                         setPartyJoinInput(normalizeRoomCode(e.target.value))
                       }
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' && partyJoinInput.length >= 4) {
-                          onJoinParty(partyJoinInput);
+                          onJoinParty(partyJoinInput, activeFormat);
                         }
                       }}
                     />
@@ -421,9 +476,9 @@ export function LobbyScreen({
                       type="button"
                       className="secondary-btn"
                       disabled={partyJoinInput.length < 4}
-                      onClick={() => onJoinParty(partyJoinInput)}
+                      onClick={() => onJoinParty(partyJoinInput, activeFormat)}
                     >
-                      JOIN PARTY
+                      JOIN ROOM
                     </button>
                   </div>
                 </>
@@ -445,7 +500,7 @@ export function LobbyScreen({
                       style={{ padding: '5px 10px', fontSize: '0.75rem' }}
                       onClick={onLeaveParty}
                     >
-                      Leave Party
+                      Leave Room
                     </button>
                   </div>
 
@@ -459,9 +514,9 @@ export function LobbyScreen({
                           color: '#94a3b8',
                         }}
                       >
-                        {partyRole === 'host'
-                          ? 'Party Room Code'
-                          : 'Joined Party Room'}
+                        {activeFormat === 'elimination'
+                          ? 'Elimination Room Code'
+                          : 'Race Room Code'}
                       </div>
                       <div
                         className="room-code-value"
@@ -474,7 +529,9 @@ export function LobbyScreen({
                       type="button"
                       className="secondary-btn"
                       onClick={() =>
-                        handleCopyInvite(buildPartyInviteUrl(partyRoomCode))
+                        handleCopyInvite(
+                          buildPartyInviteUrl(partyRoomCode, activeFormat),
+                        )
                       }
                     >
                       {copied ? <Check size={15} /> : <Copy size={15} />}
@@ -482,22 +539,33 @@ export function LobbyScreen({
                     </button>
                   </div>
 
-                  {/* Live 10-Player Roster */}
+                  {/* Live Roster */}
                   <div>
                     <div className="field-label" style={{ marginBottom: 6 }}>
                       <span data-testid="party-player-count">
-                        Players ({partyPlayers.length} / {MAX_PARTY_PLAYERS})
+                        Players ({partyPlayers.length} / {limits.max})
                       </span>
                       {partyRole === 'host' && (
-                        <button
-                          type="button"
-                          className="mini-add-bot-btn"
-                          disabled={partyPlayers.length >= MAX_PARTY_PLAYERS}
-                          onClick={onAddPartyBot}
-                        >
-                          <Plus size={12} />
-                          <span>Add Bot</span>
-                        </button>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          {partyPlayers.length < limits.min && (
+                            <button
+                              type="button"
+                              className="mini-add-bot-btn"
+                              onClick={onFillPartyMinBots}
+                            >
+                              <span>Fill to {limits.min}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="mini-add-bot-btn"
+                            disabled={partyPlayers.length >= limits.max}
+                            onClick={onAddPartyBot}
+                          >
+                            <Plus size={12} />
+                            <span>Add Bot</span>
+                          </button>
+                        </div>
                       )}
                     </div>
                     <div className="party-roster-grid">
@@ -537,23 +605,30 @@ export function LobbyScreen({
                     </div>
                   </div>
 
-                  {/* Target Wins selector */}
+                  {/* 30s Blind Pour Timer Toggle */}
                   <div>
                     <div className="field-label" style={{ marginBottom: 6 }}>
-                      <span>Match Target</span>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <Clock size={12} /> Blind Pour Timer
+                      </span>
                     </div>
-                    <div className="difficulty-row">
-                      {([3, 4, 5] as const).map((w) => (
-                        <button
-                          key={w}
-                          type="button"
-                          disabled={partyRole !== 'host'}
-                          className={`pill-choice ${partySettings.targetWins === w ? 'selected' : ''}`}
-                          onClick={() => onPartyTargetWinsChange(w)}
-                        >
-                          First to {w}
-                        </button>
-                      ))}
+                    <div className="difficulty-row" style={{ gridTemplateColumns: '1fr 1fr' }}>
+                      <button
+                        type="button"
+                        disabled={partyRole !== 'host'}
+                        className={`pill-choice ${partySettings.roundTimerSec === 30 ? 'selected' : ''}`}
+                        onClick={() => onPartyTimerChange(30)}
+                      >
+                        30s Official Timer
+                      </button>
+                      <button
+                        type="button"
+                        disabled={partyRole !== 'host'}
+                        className={`pill-choice ${partySettings.roundTimerSec === 0 ? 'selected' : ''}`}
+                        onClick={() => onPartyTimerChange(0)}
+                      >
+                        Untimed
+                      </button>
                     </div>
                   </div>
 
@@ -566,8 +641,8 @@ export function LobbyScreen({
                       }}
                     >
                       {partyPlayers.length > 0
-                        ? `✓ Connected to Party (${partyPlayers.length}/${MAX_PARTY_PLAYERS} players) — waiting for Host to start...`
-                        : 'Connecting to Party Host...'}
+                        ? `✓ Connected (${partyPlayers.length}/${limits.max} players) — waiting for Host to start...`
+                        : 'Connecting to Host...'}
                     </div>
                   )}
                 </>
@@ -608,7 +683,7 @@ export function LobbyScreen({
               <span>
                 {mode === 'local'
                   ? 'Player 1 Bottle'
-                  : mode === 'party'
+                  : isPartyMode
                     ? 'Your Bottle'
                     : onlineRole === 'guest'
                       ? 'Your Bottle (Guest)'
@@ -622,7 +697,7 @@ export function LobbyScreen({
               {FLAVOR_LIST.map((f) => {
                 const disabled =
                   (mode === 'online' && roomCode !== null && f.id === rivalFlavor) ||
-                  (mode === 'party' &&
+                  (isPartyMode &&
                     partyRoomCode !== null &&
                     takenPartyFlavors.has(f.id));
                 return (
@@ -682,13 +757,13 @@ export function LobbyScreen({
             </div>
           )}
 
-          {/* Hidden Bottles vs Visible Bottles Native HTML Switch */}
+          {/* Hidden Bottles vs Visible Bottles Switch */}
           <label className="switch-row">
             <div className="switch-copy">
               <strong>Hidden Bottles Mode</strong>
               <span>
                 {visibility === 'hidden'
-                  ? 'Bottles hidden before every reveal (pure mind-game)'
+                  ? 'Bottles stay out of sight (official default)'
                   : 'Bottles stay visible during reveals (visual peeking)'}
               </span>
             </div>
@@ -698,7 +773,7 @@ export function LobbyScreen({
               checked={visibility === 'hidden'}
               disabled={
                 (mode === 'online' && onlineRole === 'guest') ||
-                (mode === 'party' && partyRole === 'guest')
+                (isPartyMode && partyRole === 'guest')
               }
               onChange={(e) =>
                 onVisibilityChange(e.target.checked ? 'hidden' : 'visible')
@@ -731,7 +806,7 @@ export function LobbyScreen({
                 <Play size={19} fill="currentColor" />
                 <span>
                   {peerConnected
-                    ? 'START ONLINE MATCH'
+                    ? 'START 1V1 MATCH'
                     : 'WAITING FOR OPPONENT...'}
                 </span>
               </button>
@@ -742,14 +817,19 @@ export function LobbyScreen({
               <button
                 type="button"
                 className="primary-btn"
-                disabled={partyPlayers.length < 2}
+                disabled={
+                  partyPlayers.length < limits.min ||
+                  partyPlayers.length > limits.max
+                }
                 onClick={onStartPartyMatch}
               >
                 <Play size={19} fill="currentColor" />
                 <span>
-                  {partyPlayers.length < 2
-                    ? 'NEED AT LEAST 2 PLAYERS'
-                    : `START PARTY (${partyPlayers.length} PLAYERS)`}
+                  {partyPlayers.length < limits.min
+                    ? `NEED AT LEAST ${limits.min} PLAYERS (${partyPlayers.length}/${limits.min})`
+                    : activeFormat === 'elimination'
+                      ? `START ELIMINATION (${partyPlayers.length} PLAYERS)`
+                      : `START RACE (${partyPlayers.length} PLAYERS)`}
                 </span>
               </button>
             )
