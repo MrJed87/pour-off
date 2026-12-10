@@ -40,6 +40,8 @@ interface ActionBarProps {
   onDrip: () => void;
   onDumpAll: () => void;
   onLockIn: () => void;
+  /** 1v1: this player starts the round dry, so locking in ends the match. */
+  concedesMatch?: boolean;
   onNextRound: () => void;
   onShowSummary: () => void;
 }
@@ -50,6 +52,7 @@ export function ActionBar({
   isPouring,
   glassTenths,
   bottleTenths,
+  concedesMatch = false,
   isGlassFull,
   isSuddenDeath,
   antiStallRequired,
@@ -397,10 +400,16 @@ export function ActionBar({
           onClick={onLockIn}
         >
           <span>
-            {isConcede ? 'CONCEDE (0 mL)' : 'LOCK IN POUR'}
+            {concedesMatch
+              ? 'CONCEDE REMAINING ROUNDS'
+              : isConcede
+                ? 'CONCEDE (0 mL)'
+                : 'LOCK IN POUR'}
           </span>
           <small>
-            {antiStallRequired && isConcede && bottleTenths > 0
+            {concedesMatch
+              ? 'Bottle empty · ends the match'
+              : antiStallRequired && isConcede && bottleTenths > 0
               ? 'Anti-stall: add 1 drip'
               : isConcede
                 ? 'Save your bottle'

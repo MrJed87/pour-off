@@ -77,8 +77,12 @@ export function RulesDialog({ open, onClose }: RulesDialogProps) {
           </li>
           <li>
             <strong>Early Depletion &amp; Leftovers:</strong> Running out of
-            liquid early is not an instant loss; you simply have 0 mL left to
-            pour. Leftover liquid after someone hits 5 wins has no bonus value.
+            liquid early is not an instant loss. Your next round is your last:
+            you concede the remaining rounds while your opponent pours blind as
+            usual. After that round they claim 1 point for every full 2.5 mL
+            still in their bottle, up to the 5 they need; if they can't reach 5,
+            the higher score wins (level is a draw). Leftover liquid after
+            someone hits 5 wins has no bonus value.
           </li>
         </ul>
 
