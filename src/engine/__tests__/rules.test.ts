@@ -10,6 +10,7 @@ import {
   isSuddenDeath,
   resolveRound,
 } from '../rules';
+import { isConcedingMatch } from '../rules';
 import { decideAIPour } from '../ai';
 import {
   computeCommitHash,
@@ -63,12 +64,9 @@ describe('POUR OFF core game rules', () => {
     expect(r2.score).toEqual({ p1: 2, p2: 0 });
     expect(r2.winner).toBeNull();
 
-    // Opponent sweeps remaining rounds with tiny pours
-    let s = r2;
-    for (let i = 0; i < 5; i++) {
-      expect(getMaxPourTenths(s, 'p1')).toBe(0);
-      s = resolveRound(s, 0, 20).nextState;
-    }
+    // The next round is P1's concession: P2 wins it, then claims the rest.
+    expect(getMaxPourTenths(r2, 'p1')).toBe(0);
+    const s = resolveRound(r2, 0, 20).nextState;
     expect(s.score).toEqual({ p1: 2, p2: 5 });
     expect(s.winner).toBe('p2');
   });
@@ -239,3 +237,50 @@ describe('Cryptographic commit-reveal verification', () => {
     expect(overBottle).toBe(false);
   });
 });
+
+describe('empty-bottle concession', () => {
+  const play = (pours: Array<[number, number]>) => {
+    let state = createMatchState({ mode: 'local', visibility: 'hidden' });
+    for (const [a, b] of pours) state = resolveRound(state, a, b).nextState;
+    return state;
+  };
+
+  it('awards the opponent every point they can afford at 2.5 mL a point', () => {
+    // P1 pours 300, 300 (empty); P2 pours 100, 100, then 100 blind.
+    const before = play([[3000, 1000], [3000, 1000]]);
+    expect(isConcedingMatch(before, 'p1')).toBe(true);
+    expect(isConcedingMatch(before, 'p2')).toBe(false);
+    const end = resolveRound(before, 0, 1000).nextState;
+    expect(end.score).toEqual({ p1: 2, p2: 5 });
+    expect(end.winner).toBe('p2');
+    expect(end.remaining.p2).toBe(3000 - 4 * 25);
+    expect(end.history).toHaveLength(3);
+  });
+
+  it('goes to points when the opponent overspent', () => {
+    // P2 pours 200, 200, 199: 1 mL left, not enough for one 2.5 mL point.
+    const end = play([[3000, 2000], [3000, 2000], [0, 1990]]);
+    expect(end.score).toEqual({ p1: 2, p2: 1 });
+    expect(end.winner).toBe('p1');
+    expect(end.winnerReason).toContain('wins on points (2–1)');
+  });
+
+  it('claims part of the way and can end level', () => {
+    // P2 has 20 mL, pours 15 blind (wins it), then 5.0 mL claims 2: 1 + 2 = 3.
+    const partial = play([[3000, 2900], [3000, 2900], [0, 150]]);
+    expect(partial.score).toEqual({ p1: 2, p2: 3 });
+    expect(partial.winner).toBe('p2');
+
+    // P2 keeps exactly 5.0 mL and pours 0 in the blind round: 0 + 2 → 2–2 draw.
+    const level = play([[3000, 2975], [3000, 2975], [0, 0]]);
+    expect(level.score).toEqual({ p1: 2, p2: 2 });
+    expect(level.winner).toBe('draw');
+  });
+
+  it('works the same when player 2 is the one who ran dry', () => {
+    const end = play([[1000, 3000], [1000, 3000], [1000, 0]]);
+    expect(end.score).toEqual({ p1: 5, p2: 2 });
+    expect(end.winner).toBe('p1');
+  });
+});
+

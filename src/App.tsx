@@ -16,6 +16,7 @@ import {
   getLocalFirstPourer,
   getMinPourTenths,
   isAntiStallActive,
+  isConcedingMatch,
   isSuddenDeath,
   resolveRound,
 } from './engine/rules';
@@ -847,6 +848,7 @@ export function App() {
             isGlassFull={isGlassFull}
             isSuddenDeath={displaySuddenDeath}
             antiStallRequired={isAntiStallActive(match)}
+            concedesMatch={isConcedingMatch(match, activeSlot)}
             canLockIn={canLockIn}
             revealSettled={revealSettled}
             waitingNextOnline={waitingNextOnline}

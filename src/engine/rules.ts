@@ -22,6 +22,12 @@ export const TIE_TOLERANCE_TENTHS = 0;
 /** After 2 consecutive 0-0 standoffs, anti-stall requires >= 1.0 mL if you have liquid */
 export const ANTI_STALL_THRESHOLD = 2;
 export const ANTI_STALL_MIN_POUR_TENTHS = 10; // 1.0 mL
+/**
+ * When a player starts a round with an empty bottle they concede the rest of
+ * the match: after that round, the opponent claims 1 point per full 2.5 mL
+ * (one drip) still in their bottle, up to the points they need to win.
+ */
+export const CONCEDE_CLAIM_TENTHS = 25;
 
 export function formatMl(tenths: number): string {
   const clamped = Math.max(0, Math.round(tenths));
@@ -85,6 +91,11 @@ export function isSuddenDeath(state: MatchState): boolean {
   );
 }
 
+/** The player starts this round dry, so locking in concedes the match. */
+export function isConcedingMatch(state: MatchState, slot: PlayerSlot): boolean {
+  return state.winner === null && state.remaining[slot] === 0 && !isSuddenDeath(state);
+}
+
 export function isAntiStallActive(state: MatchState): boolean {
   return (
     !isSuddenDeath(state) &&
@@ -140,8 +151,8 @@ export function resolveRound(
     ? state.remaining.p2
     : clampPourTenths(state, 'p2', rawP2Pour);
 
-  const p1RemainingAfter = Math.max(0, state.remaining.p1 - p1Pour);
-  const p2RemainingAfter = Math.max(0, state.remaining.p2 - p2Pour);
+  let p1RemainingAfter = Math.max(0, state.remaining.p1 - p1Pour);
+  let p2RemainingAfter = Math.max(0, state.remaining.p2 - p2Pour);
 
   const diff = Math.abs(p1Pour - p2Pour);
   let outcome: RoundOutcome;
@@ -210,6 +221,49 @@ export function resolveRound(
       winnerReason = `Both bottles ran dry in a ${p1Score}–${p2Score} deadlock draw!`;
     }
   }
+
+  // Empty-bottle concession: a player who started this round dry could only
+  // pour 0, so this round was their last. Their opponent poured blind and
+  // keeps the result; then each full 2.5 mL they have left claims a point.
+  const emptySlot: PlayerSlot | null =
+    state.remaining.p1 === 0 ? 'p1' : state.remaining.p2 === 0 ? 'p2' : null;
+  if (winner === null && emptySlot !== null) {
+    const other: PlayerSlot = emptySlot === 'p1' ? 'p2' : 'p1';
+    const emptyName = emptySlot === 'p1' ? state.p1Name : state.p2Name;
+    const otherName = other === 'p1' ? state.p1Name : state.p2Name;
+    const otherScore = other === 'p1' ? p1Score : p2Score;
+    const otherLeft = other === 'p1' ? p1RemainingAfter : p2RemainingAfter;
+    const needed = WINS_TO_VICTORY - otherScore;
+    const claimed = Math.min(needed, Math.floor(otherLeft / CONCEDE_CLAIM_TENTHS));
+    if (other === 'p1') {
+      p1Score += claimed;
+      p1RemainingAfter -= claimed * CONCEDE_CLAIM_TENTHS;
+    } else {
+      p2Score += claimed;
+      p2RemainingAfter -= claimed * CONCEDE_CLAIM_TENTHS;
+    }
+    const claimText =
+      claimed === 1 ? 'claims 1 more point' : `claims ${claimed} more points`;
+    if (claimed === needed) {
+      winner = other;
+      winnerReason = `${emptyName} ran dry and conceded — ${otherName} ${claimText} and wins!`;
+    } else {
+      const shortText = `${emptyName} ran dry and conceded, but ${otherName} only had enough left (2.5 mL a round) to ${
+        claimed === 0 ? 'claim nothing more' : claimText.replace('claims', 'claim')
+      }`;
+      if (p1Score === p2Score) {
+        winner = 'draw';
+        winnerReason = `${shortText} — a ${p1Score}–${p2Score} draw!`;
+      } else {
+        winner = p1Score > p2Score ? 'p1' : 'p2';
+        const [hi, lo] = p1Score > p2Score ? [p1Score, p2Score] : [p2Score, p1Score];
+        winnerReason = `${shortText} — ${
+          winner === 'p1' ? state.p1Name : state.p2Name
+        } wins on points (${hi}–${lo})!`;
+      }
+    }
+  }
+
 
   const nextState: MatchState = {
     ...state,
