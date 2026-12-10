@@ -6,6 +6,7 @@ import {
 } from '../engine/rules';
 import { LiquidSurface } from '../engine/physics';
 import { FLAVORS, type BottleVisibility, type FlavorId, type PlayerSlot, type RoundRecord } from '../engine/types';
+import { bottleOutline, liquidLevel, toGravityFrame } from '../utils/bottleLiquid';
 
 export type StageViewMode =
   | 'pouring'
@@ -381,10 +382,14 @@ export function TableCanvas(props: TableCanvasProps) {
         traceBottlePath();
         ctx.clip();
 
-        // Counter-rotate by tilt so internal liquid stays roughly gravity-level
-        ctx.rotate(-tiltRad * 0.85);
-        const liqLevelY =
-          (0.5 - clampedFill) * bh * 0.88 + Math.abs(tiltRad) * 6 * scale;
+        // Undo the tilt so the surface is level with the world, and place it
+        // where the liquid covers the right share of the bottle at this angle.
+        // (A full bottle keeps a little air in the neck.)
+        ctx.rotate(-tiltRad);
+        const liqLevelY = liquidLevel(
+          toGravityFrame(bottleOutline(bw, bh, 10 * scale), tiltRad),
+          clampedFill * 0.95,
+        );
         const liqGrad = ctx.createLinearGradient(0, liqLevelY, 0, bh);
         liqGrad.addColorStop(0, flavor.primary);
         liqGrad.addColorStop(1, flavor.deep);
